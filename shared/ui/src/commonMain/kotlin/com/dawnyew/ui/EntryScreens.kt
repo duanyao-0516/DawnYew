@@ -13,6 +13,8 @@ import androidx.compose.ui.platform.LocalDensity
 import com.dawnyew.core.*
 import com.dawnyew.presentation.EditorChange
 import com.dawnyew.presentation.AmountCalculator
+import com.dawnyew.presentation.deferredMatches
+import com.dawnyew.presentation.categoryDirection
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable internal fun EntryForm(
@@ -31,11 +33,13 @@ import com.dawnyew.presentation.AmountCalculator
     val refundParent = draft.refundParentId?.let { id -> s.entries.find { it.id == id } }
     val ordinary = !editing && refundParent == null && draft.capture == null
     val continueDefault = ordinary && s.preferences.find { it.key == "continueEntry" }?.value == "true"
-    val direction = if (draft.kind == EntryKind.INCOME) Direction.INCOME else Direction.EXPENSE
+    val direction = draft.kind.categoryDirection
     val categories = s.categories.filter { it.ledgerId == draft.ledgerId && it.direction == direction && (it.enabled || it.id == draft.categoryId) }
         .sortedWith(compareBy<Category> { it.sortOrder }.thenBy { it.id })
-    val canSave = !busy && !draft.duplicateCheckPending && draft.duplicateCheckError == null &&
-        (draft.capture == null || draft.confirmed) && (draft.capture?.duplicateWarning != true || draft.duplicateAcknowledged)
+    val orders = remember(s, draft.kind, draft.ledgerId, draft.amount, draft.date, draft.merchantId, draft.recorded, draft.capture) { draft.deferredMatches(s) }
+    val reviewedOrder = draft.deferredOrderReviewed && draft.deferredReviewVersion == s.contentVersion
+    val canSave = (orders.isEmpty() || reviewedOrder) && !busy && draft.kind != null && !draft.duplicateCheckPending && draft.duplicateCheckError == null &&
+        (draft.capture == null || (draft.canConfirmOccurrence && draft.confirmed)) && (draft.capture?.duplicateWarning != true || draft.duplicateAcknowledged)
 
     // Capacity is measured before the one IME padding, using the Scaffold's actual content body.
     BoxWithConstraints(Modifier.fillMaxSize()) {
@@ -94,7 +98,7 @@ import com.dawnyew.presentation.AmountCalculator
             Column(Modifier.fillMaxSize().imePadding()) {
                 Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(contentScroll).padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (refundParent != null) Text("为原支出 ¥ ${Money.format(refundParent.amountMinor)} 添加退款", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall)
-                    EntryOcrReview(draft, busy, { change(it) }, onRetryDuplicateCheck)
+                    EntryOcrReview(draft, busy, { change(it) }, onRetryDuplicateCheck) { openDialog(EntryComposerDialog.Time) }
                     EntryAmountCategorySection(draft, busy, ordinary, ui,
                         s.ledgers.find { it.id == draft.ledgerId }?.name ?: "选择账本", categories, amountFocus,
                         onAmountClick = requestAmount,
@@ -114,6 +118,10 @@ import com.dawnyew.presentation.AmountCalculator
                         onChange = { change(it) }, onDialog = openDialog,
                         onCapture = { ui.requestInput(EntryInputMode.NONE); onCapture() },
                     )
+                    DeferredMatchPicker(s, orders, runCatching { AmountCalculator.evaluate(draft.amount) }.getOrNull(),
+                        draft.deferredOrderId.takeIf { reviewedOrder }, reviewedOrder, draft.deferredFinish) { id, finish ->
+                        change(EditorChange.DeferredOrder(id, finish))
+                    }
                     ui.error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium) }
                 }
                 EntryKeyboardAndSave(
@@ -129,7 +137,7 @@ import com.dawnyew.presentation.AmountCalculator
     }
 }
 
-@Composable internal fun EntryDetail(s: LedgerState, e: Entry, busy: Boolean, onEdit: () -> Unit, onRefund: () -> Unit, onDelete: () -> Unit, onMove: (String, String, () -> Unit) -> Unit, onOpenEntry: (String) -> Unit = {}) {
+@Composable internal fun EntryDetail(s: LedgerState, e: Entry, busy: Boolean, onEdit: () -> Unit, onRefund: () -> Unit, onDelete: () -> Unit, onMove: (String, String, () -> Unit) -> Unit, onOpenEntry: (String) -> Unit = {}, onOrder: (String) -> Unit = {}) {
     var move by remember { mutableStateOf(false) }
     val archived = s.ledgers.find { it.id == e.ledgerId }?.archived == true
     val writable = !busy && !archived && e.active
@@ -159,8 +167,13 @@ import com.dawnyew.presentation.AmountCalculator
             details?.merchantId?.let { id -> DetailFact("商家", s.dimensions.find { it.id == id }?.name.orEmpty()) }
             val tags = s.entryTags.filter { it.entryId == e.id }.mapNotNull { tag -> s.dimensions.find { it.id == tag.tagId }?.name }
             if (tags.isNotEmpty()) DetailFact("标签", tags.joinToString("、"))
-            DetailFact("来源", when (e.originKind) { OriginKind.MANUAL -> "手动记账"; OriginKind.OCR -> "截图识别后确认"; OriginKind.IMPORT -> "文件导入" })
+            DetailFact("来源", when (e.originKind) { OriginKind.MANUAL -> "手动记账"; OriginKind.OCR -> "截图识别后确认"; OriginKind.IMPORT -> "文件导入"; OriginKind.NOTIFICATION -> "通知核对后记账" })
         } }
+        s.deferredLinks.find { it.entryId == (e.parentExpenseId ?: e.id) }?.let { link ->
+            s.deferredOrders.find { it.id == link.orderId }?.let { order -> item { DashboardCard {
+                BusinessRecordRow("关联的先用后付订单", order.merchant ?: order.orderedOn, order.expectedMinor) { onOrder(order.id) }
+            } } }
+        }
         if (e.kind == EntryKind.REFUND) s.entries.find { it.id == e.parentExpenseId }?.let { parent -> item { DashboardCard {
             CardHeading("原支出")
             BusinessRecordRow(s.categories.find { it.id == parent.categoryId }?.name ?: "支出", parent.occurrence.replace('T', ' ') + if (parent.note.isNotBlank()) " · ${parent.note}" else "", parent.amountMinor, FinanceColors.expense) { onOpenEntry(parent.id) }

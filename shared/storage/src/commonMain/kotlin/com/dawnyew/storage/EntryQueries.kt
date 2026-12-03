@@ -76,11 +76,24 @@ internal suspend fun DawnYewDatabase.readCaptureDuplicates(fingerprint:String?,a
         suspend fun exists(deleted:Boolean,image:Boolean,day:Boolean):Boolean {
             val clauses=mutableListOf<String>();val args=mutableListOf<String>()
             if(image && fingerprint!=null) { clauses += "json_extract(payload,'$.captureFingerprint')=?";args += fingerprint }
-            if(day && hasDay) { clauses += "(kind='EXPENSE' AND amountMinor=? AND occurrence>=? AND occurrence<=?)";args += listOf(amountMinor.toString(),localDate+"T00:00:00",localDate+"T23:59:59") }
+            if(day && hasDay) { clauses += "(amountMinor=? AND occurrence>=? AND occurrence<=?)";args += listOf(amountMinor.toString(),localDate+"T00:00:00",localDate+"T23:59:59") }
             if(clauses.isEmpty()) return false
             return connection.usePrepared("SELECT 1 FROM entries WHERE ("+clauses.joinToString(" OR ")+")"+(if(deleted) " AND deletionGroupId IS NOT NULL" else "")+" LIMIT 1") { statement -> args.forEachIndexed { i,v -> statement.bindText(i+1,v) };statement.step() }
         }
-        CaptureDuplicateSummary(exists(false,true,false),exists(false,false,true),exists(true,true,true))
+        val notificationMatch = hasDay && connection.usePrepared("SELECT payload FROM notification_candidates WHERE status IN ('PENDING','BOOKED') AND amountMinor=?") { statement ->
+            statement.bindLong(1, requireNotNull(amountMinor))
+            var found = false
+            while (!found && statement.step()) found = queryJson.decodeFromString<NotificationCandidate>(statement.getText(0)).isCaptureAmountMatch(amountMinor, requireNotNull(localDate))
+            found
+        }
+        val transferMatch = hasDay && connection.usePrepared("SELECT 1 FROM transfers WHERE amountMinor=? AND occurrence BETWEEN ? AND ? LIMIT 1") { statement ->
+            statement.bindLong(1, requireNotNull(amountMinor))
+            statement.bindText(2, localDate+"T00:00:00")
+            statement.bindText(3, localDate+"T23:59:59")
+            statement.step()
+        }
+        val version = ledgerDao().metadata()?.contentVersion
+        CaptureDuplicateSummary(exists(false,true,false),notificationMatch || transferMatch || exists(false,false,true),exists(true,true,true),version)
     } }
 }
 

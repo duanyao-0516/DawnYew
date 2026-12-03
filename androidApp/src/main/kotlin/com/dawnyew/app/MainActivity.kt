@@ -29,6 +29,9 @@ import com.dawnyew.core.*
 import com.dawnyew.platform.crypto.BackupCrypto
 import com.dawnyew.platform.files.*
 import com.dawnyew.app.capture.*
+import com.dawnyew.app.notificationbooking.NotificationBookingAlerts
+import com.dawnyew.app.notificationbooking.NotificationBookingListener
+import com.dawnyew.app.notificationbooking.NotificationSourceSettings
 import com.dawnyew.presentation.*
 import com.dawnyew.protocol.*
 import com.dawnyew.platform.tabular.DawnYewCsvCodec
@@ -40,6 +43,7 @@ import java.util.UUID
 
 class MainActivity:FragmentActivity(),PlatformActions {
     private val app get()=application as DawnYewApplication
+    private val projectedReview by lazy { ProjectedCaptureReview(this) }
     private val controller get()=app.controller
     private val repository get()=app.repository
     private val localFiles by lazy {LocalDocumentAccess(this)}
@@ -140,6 +144,7 @@ class MainActivity:FragmentActivity(),PlatformActions {
         lifecycleScope.launch {app.sessionRevocations.collect {
             utilityPlatform.background();capture=null
             unlocked=app.session.authorized
+            if (!unlocked) projectedReview.close(keepProtectedNotice = true)
             if(external==null) {retainContentForPicker=false;releaseDocumentLauncher()}
             if(authAttempt?.let {attempt->!app.session.authenticationIsCurrent(attempt)}==true)cancelAuthentication()
             fileJob?.cancel();restorePreviewDialog?.dismiss();restorePreviewDialog=null;csvDialog?.dismiss();csvDialog=null;updateForegroundAccess()
@@ -158,7 +163,9 @@ class MainActivity:FragmentActivity(),PlatformActions {
                 if(unlocked || retainContentForPicker) {
                     Box(if(covered || !unlocked) Modifier.clearAndSetSemantics {} else Modifier) {
                     if(startupError!=null) DawnYewTheme {Surface(Modifier.fillMaxSize()) {Column(Modifier.padding(24.dp),verticalArrangement=Arrangement.Center) {Text(startupError!!);Button(onClick={app.initialize()}) {Text("重试读取")};Button(onClick={restoreProtectionBackup()}) {Text("验证并恢复保护副本")}}}}
-                    else DawnYewApp(controller,this@MainActivity,lockEnabled,capture,utilities=utilityPlatform,onBackHandlerChanged={handler->backHandler=handler;formBackCallback.isEnabled=handler!=null}) {capture=null}
+                    else DawnYewApp(controller,this@MainActivity,lockEnabled,capture,utilities=utilityPlatform,
+                        notificationBookingPage = { data -> NotificationBookingPage(data, controller) { NotificationSourceSettings(this@MainActivity) } },
+                        onBackHandlerChanged={handler->backHandler=handler;formBackCallback.isEnabled=handler!=null}) {capture=null}
                     }
                 }
                 // Material3 Surface blocks touches to siblings behind it while allowing its own unlock button.
@@ -180,10 +187,11 @@ class MainActivity:FragmentActivity(),PlatformActions {
         }
         if(authAttempt?.let { !app.session.authenticationIsCurrent(it) }==true) cancelAuthentication()
         completeAuthentication()
-        if(unlocked) {app.initialize();consumeShare()}
+        if(unlocked) {app.initialize();consumeShare();NotificationBookingListener.retryActive(this)}
         continueReturnedExternal()
         utilityPlatform.foreground()
         screenshotCapture.refresh()
+        app.applicationScope.launch { DeferredReminders.refresh(app, force = true) }
         updateForegroundAccess()
     }
     override fun onPause() {
@@ -191,9 +199,14 @@ class MainActivity:FragmentActivity(),PlatformActions {
         updateForegroundAccess()
         utilityPlatform.background()
         app.session.background(isChangingConfigurations);unlocked=app.session.authorized
+        if (!unlocked) { FloatingCaptureAccessibilityService.onAppLocked(); projectedReview.close(keepProtectedNotice = true) }
         if(!isChangingConfigurations) fileJob?.cancel()
         restorePreviewDialog?.dismiss();restorePreviewDialog=null;csvDialog?.dismiss();csvDialog=null
         super.onPause()
+    }
+    override fun onStop() {
+        projectedReview.close(keepProtectedNotice = app.session.lockEnabled)
+        super.onStop()
     }
     override fun onDestroy() {
         controller.personalityTests.suspendAccess()
@@ -211,6 +224,7 @@ class MainActivity:FragmentActivity(),PlatformActions {
     override fun onNewIntent(intent:Intent) {
         app.pendingCapture?.takeIf { it.token != intent.getStringExtra(CaptureRuntime.EXTRA_TOKEN) }?.let { CaptureRuntime.discard(this, it.token) }
         app.pendingCapture = null
+        app.pendingDeferredReminder = null
         super.onNewIntent(intent);utilityPlatform.background();app.revokeSession();cancelAuthentication();fileJob?.cancel();unlocked=app.session.authorized
         retainContentForPicker=false;releaseDocumentLauncher();updateForegroundAccess()
         pendingShare=null;pendingShortcut=null;pendingCaptureAction=null;pendingFloatingAction=null;setIntent(intent);acceptShare(intent);acceptShortcut(intent);acceptCapture(intent);acceptFloating(intent);if(unlocked) consumeShare()
@@ -237,8 +251,11 @@ class MainActivity:FragmentActivity(),PlatformActions {
         val data = controller.ui.value.dataset ?: return true
         if (external != null || fileJob?.isActive == true || controller.ui.value.busy || controller.pendingOperation.value != null) return true
         pendingFloatingAction = null
-        if (action.kind == "resume") {
-            runFileTask { app.floatingCapture.resume(action.token) }
+        if (action.kind == "resume" || action.kind == "resume-projected") {
+            runFileTask {
+                if (action.kind == "resume-projected") app.projectedCapture.resume(action.token, projectedReview::present)
+                else app.floatingCapture.resume(action.token)
+            }
         } else {
             val entry = data.entries.firstOrNull { it.id == action.entryId }
             if (data.datasetId != action.datasetId || entry == null) controller.notify("这笔账单不属于当前数据，请切回原账本数据查看")
@@ -250,6 +267,14 @@ class MainActivity:FragmentActivity(),PlatformActions {
     }
     private fun acceptCapture(intent: Intent?) {
         when (intent?.action) {
+            DeferredReminders.ACTION_VIEW -> {
+                app.pendingDeferredReminder = DeferredReminders.ticket(intent)
+                intent.action = null
+            }
+            NotificationBookingAlerts.ACTION_OPEN_INBOX -> {
+                pendingShortcut = "NOTIFICATION_INBOX"
+                intent.action = null
+            }
             CaptureRuntime.ACTION_REVIEW -> {
                 val token = intent.getStringExtra(CaptureRuntime.EXTRA_TOKEN)
                 if (token != null && runCatching { UUID.fromString(token).toString() == token }.getOrDefault(false))
@@ -275,15 +300,11 @@ class MainActivity:FragmentActivity(),PlatformActions {
         }
         val input = CaptureRuntime.take(this, pending.token, repository.epoch)
         if (input == null) { controller.notify("截图已过期或本地数据已切换，请重新截屏"); return true }
-        val epoch = sessionEpoch
-        val generation = repository.epoch
-        runFileTask(onRejected = { if (input is CapturePayload.Pixels) input.bitmap.recycle() }) {
-            val result = when (input) {
-                is CapturePayload.Pixels -> CaptureRecognizer.fromBitmap(this@MainActivity, input.bitmap)
-                is CapturePayload.Recognized -> input.result
-            }
-            if (epoch == sessionEpoch && generation == repository.epoch && unlocked && !deviceLocked) acceptRecognition(result)
+        if (input is CapturePayload.Recognized) {
+            acceptRecognition(input.result)
+            return true
         }
+        projectedReview.recognize(input as CapturePayload.Pixels)
         return true
     }
     private fun acceptShortcut(intent:Intent?) {
@@ -292,10 +313,22 @@ class MainActivity:FragmentActivity(),PlatformActions {
         intent.action=null
     }
     private fun consumeShortcut() {
-        val kind=pendingShortcut ?: return
+        val kind = if (app.pendingDeferredReminder != null) "DEFERRED_REMINDER" else pendingShortcut ?: return
         if(!resumed || !unlocked || covered || !app.session.authorized || deviceLocked || external!=null || controller.ui.value.busy || controller.pendingOperation.value!=null) return
         val data=controller.ui.value.dataset ?: return
         pendingShortcut=null
+        if (kind == "DEFERRED_REMINDER") {
+            val id = app.pendingDeferredReminder?.let { DeferredReminders.resolve(app, it) }
+            app.pendingDeferredReminder = null
+            if (id != null) controller.finance.open("待扣款", id) else controller.notify("这条提醒已失效，订单或当前账本已变化。")
+            return
+        }
+        if (kind == "NOTIFICATION_INBOX") {
+            controller.finance.open("通知账单")
+            NotificationBookingAlerts.dismiss(this)
+            NotificationBookingListener.retryActive(this)
+            return
+        }
         if(kind=="CAPTURE_SETTINGS") {
             controller.finance.open("自动")
             val actionToken = pendingCaptureAction
@@ -330,7 +363,8 @@ class MainActivity:FragmentActivity(),PlatformActions {
     }
     private fun unlock()=authenticate("解锁 DawnYew") {
         if(app.lockStore.repairRequired) app.lockStore.persist(true)
-        lockEnabled=app.lockStore.enabled;app.session.configureLock(lockEnabled);unlocked=true;covered=false;updateSecureWindow();app.initialize();screenshotCapture.refresh();consumeShare()
+        lockEnabled=app.lockStore.enabled;app.session.configureLock(lockEnabled);unlocked=true;covered=false;updateSecureWindow();app.initialize();screenshotCapture.refresh();consumeShare();NotificationBookingListener.retryActive(this)
+        app.applicationScope.launch { DeferredReminders.refresh(app, force = true) }
     }
     private fun authenticate(reason:String,onCancelled:()->Unit={},onSuccess:()->Unit) {
         if(authRunning) {onCancelled();return}
@@ -340,6 +374,7 @@ class MainActivity:FragmentActivity(),PlatformActions {
             AlertDialog.Builder(this).setTitle("设备认证不可用").setMessage("请先在系统设置中启用 PIN、图案、密码或支持的强生物识别，然后返回重试。不会使用自定义弱口令替代。").setPositiveButton("知道了",null).show();return
         }
         val attempt=app.session.beginAuthentication();unlocked=app.session.authorized;authAttempt=attempt;authSuccess=onSuccess;authFailure=onCancelled;authCompleted=false;authRunning=true;updateForegroundAccess()
+        if (!unlocked) FloatingCaptureAccessibilityService.onAppLocked()
         authentication=BiometricPrompt(this,ContextCompat.getMainExecutor(this),object:BiometricPrompt.AuthenticationCallback() {
             override fun onAuthenticationSucceeded(result:BiometricPrompt.AuthenticationResult) {
                 if(authAttempt!=attempt || !app.session.authenticationIsCurrent(attempt))return
@@ -371,7 +406,12 @@ class MainActivity:FragmentActivity(),PlatformActions {
     override fun setAppLock(enabled:Boolean) {
         if(enabled==lockEnabled) return
         authenticate(if(enabled) "启用应用锁" else "关闭应用锁") {
-            app.lockStore.persist(enabled);lockEnabled=enabled;app.session.configureLock(enabled);unlocked=true;updateSecureWindow();controller.notify(if(enabled) "已启用应用锁，离开应用后立即锁定" else "已关闭应用锁")
+            app.lockStore.persist(enabled);lockEnabled=enabled;app.session.configureLock(enabled);unlocked=true;updateSecureWindow()
+            if (enabled) {
+                FloatingCaptureNotifications.removeUnprotectedResults(this)
+                FloatingCaptureAccessibilityService.dismissPending()
+            }
+            controller.notify(if(enabled) "已启用应用锁，离开应用后立即锁定" else "已关闭应用锁")
         }
     }
     private fun launchExternal(operation:PendingExternal,intent:Intent) {
@@ -635,8 +675,20 @@ class MainActivity:FragmentActivity(),PlatformActions {
         acceptRecognition(result)
     }
     private fun acceptRecognition(result: CaptureRecognition) {
+        if (result.deferred != null) { controller.openDeferredCapture(result.deferred); return }
+        if (result.reviewLedgerId != null && result.draft != null) {
+            val ledgerId = result.reviewLedgerId
+            if (controller.ui.value.dataset?.ledgers?.none { it.id == ledgerId && !it.archived } != false) {
+                controller.notify("原账本已变化，请重新截屏核对")
+                return
+            }
+            controller.beginEditor(ledgerId, capture = result.draft)
+            val editor = controller.editor.value
+            if (editor != null && result.reviewCategoryId != null) controller.changeEditor(editor.operationId, EditorChange.Category(result.reviewCategoryId))
+            return
+        }
         if (result.draft == null) AlertDialog.Builder(this).setTitle("这张截图不适合直接生成账单")
-            .setMessage(result.explanation + "\n请返回手动记账；本次没有保存任何账单。").setPositiveButton("知道了", null).show()
+            .setMessage(result.explanation + "\n本次没有保存账单。").setPositiveButton("知道了", null).show()
         else capture = result.draft
     }
     override fun clearAllData()=sensitive("确认清空全部记账数据") {runFileTask {

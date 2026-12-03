@@ -126,6 +126,21 @@ class GenerationRepositoryTest {
         fun active() = File(root, "active").readText()
         suspend fun close() { repository.close(); directory.deleteRecursively() }
     }
+    @Test fun reminderGenerationChecksOnlyExistingValidatedPointer() {
+        val f = Fixture()
+        try {
+            val pointer = File(f.root, "active")
+            assertNull(f.repository.persistedGenerationId())
+            assertFalse(f.root.exists())
+            assertTrue(f.root.mkdirs())
+            val id = f.env.id()
+            pointer.writeText("gen-" + id)
+            assertEquals(id, f.repository.persistedGenerationId())
+            pointer.writeText("x".repeat(40))
+            assertNull(f.repository.persistedGenerationId())
+            assertTrue(f.states.isEmpty())
+        } finally { f.directory.deleteRecursively() }
+    }
     @Test fun financeQueriesReachTheAuthorizedDatabaseDelegate()=runBlocking {
         val f=Fixture()
         try {

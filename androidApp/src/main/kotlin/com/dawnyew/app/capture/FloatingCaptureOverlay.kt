@@ -1,56 +1,103 @@
 package com.dawnyew.app.capture
 
+import com.dawnyew.platform.ocr.CaptureTiming
+import android.animation.ValueAnimator
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.PixelFormat
-import android.graphics.Typeface
+import android.graphics.Rect
+import android.graphics.Canvas
 import android.graphics.drawable.GradientDrawable
-import android.os.Handler
-import android.os.Looper
 import android.os.Build
-import android.text.InputFilter
-import android.text.InputType
+import android.os.SystemClock
 import android.view.ContextThemeWrapper
 import android.view.Gravity
-import android.view.KeyEvent
+import android.view.SurfaceControl
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowInsets
+import android.view.WindowInsetsAnimation
 import android.view.WindowManager
-import android.widget.AdapterView
-import android.widget.ArrayAdapter
-import android.widget.Button
-import android.widget.EditText
-import android.widget.LinearLayout
-import android.widget.ScrollView
-import android.widget.Spinner
+import android.view.animation.PathInterpolator
+import android.widget.FrameLayout
 import android.widget.TextView
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
-import com.dawnyew.core.Category
-import com.dawnyew.core.Direction
-import com.dawnyew.core.Money
-import com.dawnyew.core.validateOccurrence
+import androidx.core.view.doOnPreDraw
+import com.dawnyew.app.DawnYewApplication
+import kotlin.math.roundToInt
 
 /** Real accessibility windows, independent of any Activity or Compose view tree. */
 internal class FloatingCaptureOverlay(
-    serviceContext: Context,
+    private val serviceContext: Context,
     private val preferences: FloatingCapturePreferences,
     private val capture: () -> Unit,
+    private val prepare: () -> Unit,
+    private val windowChanged: () -> Unit,
 ) {
-    private val context = ContextThemeWrapper(serviceContext, android.R.style.Theme_Material_Light_NoActionBar)
     private val windows = serviceContext.getSystemService(WindowManager::class.java)
-    private val handler = Handler(Looper.getMainLooper())
-    private val brand = Color.rgb(0, 191, 174)
-    private val ink = Color.rgb(26, 49, 45)
-    private val muted = Color.rgb(99, 117, 111)
-    private var ball: TextView? = null
-    private var ballLayout: WindowManager.LayoutParams? = null
-    private var confirmation: View? = null
+    private open inner class ObservedFrame(context: Context) : FrameLayout(context) {
+        private val created = SystemClock.uptimeMillis()
+        private var attachedOnce = false
+        private var drawn = false
+        private var requestedLayoutAt: Long? = null
+        val registered get() = isAttachedToWindow || (!attachedOnce && parent != null && SystemClock.uptimeMillis() - created < 2_000)
+        val visibleOnScreen get() = drawn && isAttachedToWindow && windowVisibility == View.VISIBLE && isShown &&
+            width > 0 && height > 0 && getGlobalVisibleRect(Rect())
+        fun layoutStillStalled(): Boolean {
+            if (!isAttachedToWindow || windowVisibility != View.VISIBLE || !isShown ||
+                (drawn && width > 0 && height > 0 && getGlobalVisibleRect(Rect()))) return false
+            val now = SystemClock.uptimeMillis()
+            if (now - created < 1_500) return false
+            val requested = requestedLayoutAt
+            if (requested != null) return now - requested >= 2_000
+            requestedLayoutAt = now
+            requestLayout()
+            invalidate()
+            return false
+        }
+        override fun onAttachedToWindow() { super.onAttachedToWindow(); attachedOnce = true; windowChanged() }
+        override fun onDetachedFromWindow() { super.onDetachedFromWindow(); windowChanged() }
+        override fun onWindowVisibilityChanged(visibility: Int) {
+            super.onWindowVisibilityChanged(visibility)
+            if (visibility != View.VISIBLE) { drawn = false; requestedLayoutAt = null }
+            windowChanged()
+        }
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) { super.onSizeChanged(w, h, oldw, oldh); windowChanged() }
+        override fun dispatchDraw(canvas: Canvas) {
+            super.dispatchDraw(canvas)
+            if (!drawn && width > 0 && height > 0) { drawn = true; requestedLayoutAt = null; windowChanged() }
+        }
+    }
+    private var ball: BallWindow? = null
+    private var confirmation: ObservedFrame? = null
+    private val stalledBallRetry = FloatingWindowRetry()
+    private var processing: View? = null
+    private var preparedControls: FloatingReviewForm.Controls? = null
+    private var preparedDark = false
+    val ballVisible get() = ball?.visibleOnScreen == true
+    val confirmationVisible get() = confirmation?.visibleOnScreen == true
+    val confirmationRegistered get() = confirmation?.registered == true
     private var confirmationLayout: WindowManager.LayoutParams? = null
+    private var restyleConfirmation: (() -> Unit)? = null
+    private var submitUnchanged: ((FloatingCaptureReview) -> Boolean)? = null
+    private var confirmationDark = false
     private var backCallback: OnBackInvokedCallback? = null
-    private val fade = Runnable { ball?.animate()?.alpha(.48f)?.setDuration(250)?.start() }
+
+    private fun darkTheme(): Boolean {
+        val app = serviceContext.applicationContext as DawnYewApplication
+        val mode = if (app.session.authorized) app.repository.state.value?.preferences?.find { it.key == "theme" }?.value else null
+        return when (mode) {
+            "light" -> false
+            "dark" -> true
+            else -> serviceContext.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
+        }
+    }
+
+    private fun themedContext(dark: Boolean) = ContextThemeWrapper(serviceContext,
+        if (dark) android.R.style.Theme_Material_NoActionBar else android.R.style.Theme_Material_Light_NoActionBar)
 
     private data class Screen(val width: Int, val height: Int, val left: Int, val right: Int, val top: Int, val bottom: Int)
     private fun screen(): Screen {
@@ -58,209 +105,558 @@ internal class FloatingCaptureOverlay(
         val insets = metrics.windowInsets.getInsetsIgnoringVisibility(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
         return Screen(metrics.bounds.width(), metrics.bounds.height(), insets.left, insets.right, insets.top, insets.bottom)
     }
-    private fun dp(value: Int) = (value * context.resources.displayMetrics.density + .5f).toInt()
-    private fun background(color: Int, radius: Int = 14, stroke: Boolean = false) = GradientDrawable().apply {
-        setColor(color); cornerRadius = dp(radius).toFloat()
-        if (stroke) setStroke(dp(1), Color.rgb(221, 231, 225))
+
+    private fun dp(value: Int) = (value * serviceContext.resources.displayMetrics.density + .5f).toInt()
+    private fun background(color: Int, radius: Int = 14, stroke: Int? = null) = GradientDrawable().apply {
+        setColor(color)
+        cornerRadius = dp(radius).toFloat()
+        stroke?.let { setStroke(dp(1), it) }
     }
-    private fun wakeBall() { handler.removeCallbacks(fade); ball?.animate()?.cancel(); ball?.alpha = 1f }
-    private fun idleBall() { handler.removeCallbacks(fade); handler.postDelayed(fade, 3_000) }
 
     fun showBall() {
-        if (ball != null || confirmation != null) return
-        val size = dp(52)
-        val display = screen()
-        val position = FloatingBallGeometry.position(display.width - display.left - display.right, display.height,
-            size, display.top, display.bottom, preferences.onRight, preferences.verticalFraction)
-        val layout = WindowManager.LayoutParams(size, size, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_SECURE, PixelFormat.TRANSLUCENT).apply {
+        if (confirmation?.registered == true || processing != null) return
+        ball?.takeIf { it.registered }?.let {
+            if (it.visibleOnScreen) { stalledBallRetry.reset(); return }
+            if (!it.layoutStillStalled() || !stalledBallRetry.shouldReplace(SystemClock.uptimeMillis())) return
+        }
+        hideBall()
+        val view = BallWindow(darkTheme())
+        windows.addView(view, view.parameters)
+        ball = view
+    }
+
+    fun styleChanged() { ball?.applyPreferences() }
+
+    fun clearBallForCapture(allowAbsent: Boolean = false, result: (Boolean) -> Unit) {
+        val window = ball
+        if (window == null || !window.isAttachedToWindow) result(allowAbsent) else window.clearForCapture(result)
+    }
+
+    private inner class BallWindow(dark: Boolean) : ObservedFrame(themedContext(dark)) {
+        private var style = preferences.style
+        val onRight get() = style.onRight
+        private val gesture = FloatingBallInteraction()
+        private val slop = ViewConfiguration.get(context).scaledTouchSlop
+        private var downX = 0f
+        private var downY = 0f
+        private var start = FloatingBallPosition(0, 0)
+        private var startedDocked = true
+        private var writingPosition = false
+        private var size = 1
+        private var dockGeometry = FloatingBallGeometry.Dock(1, 1)
+        private var docked = true
+        private var reveal: ValueAnimator? = null
+        private var clearedFrame: ((Boolean) -> Unit)? = null
+        private var softwareFramePending = false
+        private val frameCommitted = Runnable { finishClear(true) }
+        private var presentation: FloatingFramePresentation? = null
+
+        // This persistent handle contains no financial data and may appear in ordinary system screenshots.
+        val parameters = WindowManager.LayoutParams(1, 1, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN, PixelFormat.TRANSLUCENT).apply {
             gravity = Gravity.TOP or Gravity.LEFT
-            x = display.left + position.x; y = position.y
+            setFitInsetsTypes(0)
+            if (Build.VERSION.SDK_INT >= 34) setCanPlayMoveAnimation(false)
             title = "DawnYew 悬浮记账"
         }
-        val view = TextView(context).apply {
-            text = "记"; textSize = 20f; setTextColor(Color.WHITE); gravity = Gravity.CENTER
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            background = background(brand, 26); elevation = dp(5).toFloat()
-            contentDescription = "截屏记账，拖动调整位置"
-            isClickable = true; isFocusable = true
-            setOnClickListener { capture() }
+        private val touchArea = FrameLayout(context).apply {
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         }
-        var downX = 0f; var downY = 0f; var startX = 0; var startY = 0; var dragging = false
-        val slop = ViewConfiguration.get(context).scaledTouchSlop
-        view.setOnTouchListener { _, event ->
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    wakeBall(); downX = event.rawX; downY = event.rawY; startX = layout.x; startY = layout.y; dragging = false
-                    true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val dx = event.rawX - downX; val dy = event.rawY - downY
-                    if (dx * dx + dy * dy > slop * slop) dragging = true
-                    if (dragging) {
+        private val cat = FloatingCatView(context)
+        private val collapse = Runnable {
+            if (ball === this && gesture.collapseIfIdle()) dock()
+        }
+
+        init {
+            clipChildren = true
+            isClickable = true
+            isFocusable = true
+            addView(touchArea)
+            touchArea.addView(cat)
+            addOnLayoutChangeListener { root, left, top, right, bottom, _, _, _, _ ->
+                root.systemGestureExclusionRects = listOf(Rect(0, 0, right - left, bottom - top))
+            }
+            setOnClickListener {
+                if (ball !== this || !visibleOnScreen) return@setOnClickListener
+                when (gesture.click(style.expandBeforeCapture)) {
+                    BallTap.EXPAND -> {
                         val bounds = screen()
-                        layout.x = (startX + dx.toInt()).coerceIn(bounds.left, (bounds.width - bounds.right - size).coerceAtLeast(bounds.left))
-                        layout.y = (startY + dy.toInt()).coerceIn(bounds.top.coerceAtMost((bounds.height - size).coerceAtLeast(0)),
-                            (bounds.height - bounds.bottom - size).coerceAtLeast(bounds.top))
-                        if (view.isAttachedToWindow) windows.updateViewLayout(view, layout)
+                        parameters.x = if (style.onRight) bounds.width - bounds.right - size else bounds.left
+                        full(watchOutside = true)
+                        updateWindow()
+                        animateReveal()
+                        prepare()
+                        postDelayed(collapse, 4_000)
                     }
-                    true
+                    BallTap.CAPTURE -> {
+                        removeCallbacks(collapse)
+                        capture()
+                        // A successful capture keeps this exact geometry until the pixels are acquired.
+                        if (ball === this && isEnabled && parameters.width == size) dock()
+                    }
+                    BallTap.NONE -> Unit
                 }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    if (dragging) {
-                        val bounds = screen()
-                        preferences.onRight = layout.x + size / 2 >= bounds.width / 2
-                        preferences.verticalFraction = FloatingBallGeometry.verticalFraction(layout.y, bounds.height, size, bounds.top, bounds.bottom)
-                        layout.x = if (preferences.onRight) (bounds.width - bounds.right - size).coerceAtLeast(bounds.left) else bounds.left
-                        if (view.isAttachedToWindow) windows.updateViewLayout(view, layout)
-                    } else if (event.actionMasked == MotionEvent.ACTION_UP) view.performClick()
-                    idleBall(); true
+            }
+            resize()
+            dock()
+        }
+
+        private fun resize() {
+            val bounds = screen()
+            size = minOf(dp(style.touchSizeDp), bounds.width - bounds.left - bounds.right,
+                bounds.height - bounds.top - bounds.bottom).coerceAtLeast(1)
+            val diameter = dp((style.radiusDp * 2).roundToInt()).coerceIn(1, size)
+            dockGeometry = FloatingBallGeometry.dock(size, diameter, style.visibleFraction)
+            parameters.height = size
+            touchArea.layoutParams = LayoutParams(size, size, Gravity.LEFT or Gravity.TOP)
+            cat.layoutParams = LayoutParams(diameter, diameter, Gravity.CENTER)
+            cat.onRight = style.onRight
+        }
+
+        private fun dock() {
+            removeCallbacks(collapse)
+            stopReveal()
+            docked = true
+            val bounds = screen()
+            val position = FloatingBallGeometry.position(bounds.width - bounds.left - bounds.right, bounds.height,
+                size, bounds.top, bounds.bottom, style.onRight, style.verticalFraction, dockGeometry.inputWidth)
+            parameters.width = dockGeometry.inputWidth
+            // Keep the input window eligible for touches even when the disc is fully transparent.
+            parameters.alpha = if (style.opacity == 0f) 1f else style.opacity
+            cat.alpha = if (style.opacity == 0f) 0f else 1f
+            parameters.flags = parameters.flags and WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH.inv()
+            parameters.x = bounds.left + position.x
+            parameters.y = position.y
+            touchArea.translationX = dockGeometry.contentOffset(size, style.onRight).toFloat()
+            cat.onRight = style.onRight
+            contentDescription = if (style.expandBeforeCapture) "展开悬浮球，拖动调整位置" else "截屏记账，拖动调整位置"
+            updateWindow()
+        }
+
+        private fun full(watchOutside: Boolean) {
+            stopReveal()
+            docked = false
+            parameters.width = size
+            parameters.alpha = 1f
+            val flag = WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
+            parameters.flags = if (watchOutside) parameters.flags or flag else parameters.flags and flag.inv()
+            touchArea.translationX = 0f
+            contentDescription = "截屏记账，拖动调整位置"
+        }
+
+        private fun animateReveal() {
+            if (!ValueAnimator.areAnimatorsEnabled()) return
+            // Only the artwork moves. The complete touch window and outside-touch routing are
+            // already in place, so a second tap can capture at any point during the animation.
+            val startX = (if (style.onRight) 1 else -1) * (size - dockGeometry.contentWidth).toFloat()
+            val initialOpacity = style.opacity
+            cat.translationX = startX
+            cat.alpha = initialOpacity
+            reveal = ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = 160
+                interpolator = PathInterpolator(.2f, 0f, 0f, 1f)
+                addUpdateListener {
+                    val progress = it.animatedFraction
+                    cat.translationX = startX * (1f - progress)
+                    cat.alpha = initialOpacity + (1f - initialOpacity) * progress
                 }
-                else -> false
+                start()
             }
         }
-        windows.addView(view, layout)
-        ball = view; ballLayout = layout; idleBall()
+
+        private fun stopReveal() {
+            reveal?.cancel()
+            reveal = null
+            cat.translationX = 0f
+            cat.alpha = 1f
+        }
+
+        /** Submit transparent pixels through the existing surface before WMS can animate its removal. */
+        fun clearForCapture(result: (Boolean) -> Unit) {
+            removeCallbacks(collapse)
+            // A quick second tap may arrive during reveal. Freeze the current pose until the
+            // captured pixels arrive so the returning cat occupies exactly the tapped position.
+            reveal?.cancel()
+            reveal = null
+            gesture.reset()
+            isEnabled = false
+            isClickable = false
+            contentDescription = null
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            parameters.flags = (parameters.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) and
+                WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH.inv()
+            updateWindow()
+            cat.visibility = View.INVISIBLE
+            clearedFrame = result
+            if (!isHardwareAccelerated) softwareFramePending = true
+            else if (!awaitCompositor()) viewTreeObserver.registerFrameCommitCallback(frameCommitted)
+            invalidate()
+        }
+
+        fun speak(): Rect {
+            parameters.alpha = 1f
+            cat.alpha = 1f
+            cat.visibility = View.VISIBLE
+            updateWindow()
+            val origin = IntArray(2).also(cat::getLocationOnScreen)
+            return Rect(origin[0], origin[1], origin[0] + cat.width, origin[1] + cat.height)
+        }
+
+        fun silence() { if (!isEnabled) cat.visibility = View.INVISIBLE }
+
+        fun restoreAfterCapture() {
+            style = preferences.style
+            isEnabled = true
+            isClickable = true
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+            parameters.flags = parameters.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+            cat.visibility = View.VISIBLE
+            resize()
+            dock()
+        }
+
+        fun refitDuringCapture() {
+            val wasDocked = docked
+            resize()
+            dock()
+            if (!wasDocked) {
+                val bounds = screen()
+                parameters.x = if (style.onRight) bounds.width - bounds.right - size else bounds.left
+                full(watchOutside = false)
+            }
+            contentDescription = null
+            updateWindow()
+        }
+
+        private fun awaitCompositor(): Boolean {
+            if (Build.VERSION.SDK_INT < 33) return false
+            val root = rootSurfaceControl ?: return false
+            return SurfaceControl.Transaction().use { transaction ->
+                if (Build.VERSION.SDK_INT >= 35) {
+                    val frame = FloatingFramePresentation({ task, delay -> postDelayed(task, delay) },
+                        { removeCallbacks(it) }) { finishClear(true) }
+                    presentation = frame
+                    transaction.addTransactionCompletedListener(context.mainExecutor) { frame.presented() }
+                    // Some Android builds silently skip the completed listener. Only a committed
+                    // transaction can start the grace period; both paths go through the same frame gate.
+                    transaction.addTransactionCommittedListener(context.mainExecutor) { frame.committed() }
+                } else {
+                    transaction.addTransactionCommittedListener(context.mainExecutor) { frameCommitted.run() }
+                }
+                root.applyTransactionOnDraw(transaction).also { applied ->
+                    if (!applied) { presentation?.cancel(); presentation = null }
+                }
+            }
+        }
+
+        private fun finishClear(submitted: Boolean) {
+            val result = clearedFrame ?: return
+            clearedFrame = null
+            presentation?.cancel()
+            presentation = null
+            softwareFramePending = false
+            result(submitted && ball === this && isAttachedToWindow)
+        }
+
+        override fun dispatchDraw(canvas: Canvas) {
+            super.dispatchDraw(canvas)
+            if (softwareFramePending) {
+                softwareFramePending = false
+                // The software renderer unlocks and posts its Canvas when this traversal returns.
+                post(frameCommitted)
+            }
+        }
+
+        private fun updateWindow() {
+            if (isAttachedToWindow && ball === this) windows.updateViewLayout(this, parameters)
+        }
+
+        fun applyPreferences() {
+            if (writingPosition || ball !== this || !isEnabled) return
+            val next = preferences.style
+            if (next == style) return
+            style = next
+            gesture.reset()
+            resize()
+            dock()
+        }
+
+        override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+            if (event.actionMasked == MotionEvent.ACTION_OUTSIDE) {
+                if (ball === this && gesture.collapseIfIdle()) dock()
+                return true
+            }
+            return super.dispatchTouchEvent(event)
+        }
+
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            if (ball !== this || !isAttachedToWindow) return false
+            if (clearedFrame != null) return true
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    removeCallbacks(collapse)
+                    downX = event.rawX
+                    downY = event.rawY
+                    val touchInset = if (docked && style.onRight) dockGeometry.inputWidth - dockGeometry.contentWidth else 0
+                    start = FloatingBallPosition(parameters.x + touchInset, parameters.y)
+                    startedDocked = !gesture.expanded
+                    gesture.down()
+                }
+                MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_CANCEL -> {
+                    gesture.reset()
+                    dock()
+                }
+                MotionEvent.ACTION_MOVE -> move(event)
+                MotionEvent.ACTION_UP -> {
+                    move(event)
+                    when (gesture.up()) {
+                        BallRelease.TAP -> performClick()
+                        BallRelease.DROP -> {
+                            val bounds = screen()
+                            val onRight = parameters.x + size / 2 >= (bounds.left + bounds.width - bounds.right) / 2
+                            val height = FloatingBallGeometry.verticalFraction(parameters.y, bounds.height, size, bounds.top, bounds.bottom)
+                            writingPosition = true
+                            try { preferences.setPosition(onRight, height) } finally { writingPosition = false }
+                            style = preferences.style
+                            dock()
+                        }
+                        BallRelease.NONE -> Unit
+                    }
+                }
+            }
+            return true
+        }
+
+        private fun move(event: MotionEvent) {
+            if (!gesture.tracking) return
+            val dx = event.rawX - downX
+            val dy = event.rawY - downY
+            if (dx * dx + dy * dy > slop * slop && gesture.startDrag()) full(watchOutside = false)
+            if (!gesture.dragging) return
+            val bounds = screen()
+            val pos = FloatingBallGeometry.dragPosition(start, style.onRight, dx.toInt(), dy.toInt(),
+                size, bounds.left, bounds.top, bounds.width - bounds.right, bounds.height - bounds.bottom, startedDocked, dockGeometry.contentWidth)
+            parameters.x = pos.x
+            parameters.y = pos.y
+            updateWindow()
+        }
+
+        override fun onDetachedFromWindow() {
+            if (clearedFrame != null) {
+                presentation?.cancel()
+                viewTreeObserver.unregisterFrameCommitCallback(frameCommitted)
+                removeCallbacks(frameCommitted)
+                // Do not re-enter WindowManager while it is detaching this root.
+                context.mainExecutor.execute { finishClear(false) }
+            }
+            removeCallbacks(collapse)
+            stopReveal()
+            gesture.reset()
+            super.onDetachedFromWindow()
+        }
+    }
+
+    private fun removeWindow(view: View) {
+        // addView registers the root before its first attachment callback can run.
+        try { windows.removeViewImmediate(view) } catch (_: IllegalArgumentException) { /* Already removed by WindowManager. */ }
     }
 
     fun hideBall() {
-        handler.removeCallbacks(fade)
-        ball?.let { it.animate().cancel(); if (it.isAttachedToWindow) windows.removeViewImmediate(it) }
-        ball = null; ballLayout = null
+        val previous = ball
+        ball = null
+        previous?.let(::removeWindow)
+    }
+
+    /** Show only after screenshot pixels have left the display. This status never receives input. */
+    fun showProcessing() {
+        if (processing != null) return
+        val handle = ball?.takeIf { it.isAttachedToWindow && !it.isEnabled } ?: return
+        val speaker = handle.speak()
+        val dark = darkTheme()
+        val context = themedContext(dark)
+        val label = TextView(context).apply {
+            text = "识别中…"
+            textSize = 13f
+            gravity = Gravity.CENTER
+            setTextColor(if (dark) Color.WHITE else Color.rgb(40, 51, 46))
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            val round = dp(12).toFloat()
+            val near = dp(3).toFloat()
+            background = GradientDrawable().apply {
+                setColor(if (dark) Color.rgb(44, 43, 40) else Color.rgb(255, 249, 237))
+                val left = if (handle.onRight) round else near
+                val right = if (handle.onRight) near else round
+                cornerRadii = floatArrayOf(round, round, round, round, right, right, left, left)
+            }
+        }
+        val bounds = screen()
+        val width = (bounds.width - bounds.left - bounds.right).coerceAtLeast(1)
+        label.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.AT_MOST),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
+        val params = WindowManager.LayoutParams(label.measuredWidth, label.measuredHeight,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN, PixelFormat.TRANSLUCENT).apply {
+            gravity = Gravity.TOP or Gravity.LEFT
+            val start = if (handle.onRight) speaker.left - dp(2) - label.measuredWidth else speaker.right + dp(2)
+            x = start.coerceIn(bounds.left, (bounds.width - bounds.right - label.measuredWidth).coerceAtLeast(bounds.left))
+            y = (speaker.centerY() - label.measuredHeight / 2).coerceIn(bounds.top,
+                (bounds.height - bounds.bottom - label.measuredHeight).coerceAtLeast(bounds.top))
+            setFitInsetsTypes(0)
+            title = "DawnYew 识别中"
+        }
+        windows.addView(label, params)
+        processing = label
+        // Give the generic status its first draw. Inflate empty widgets during OCR rather than
+        // making the first receipt pay the framework's EditText and button initialization cost.
+        label.doOnPreDraw {
+            label.post {
+                if (processing === label) {
+                    CaptureTiming.mark("DY.controlsBegin")
+                    preparedControls = try { FloatingReviewForm.Controls(context) } catch (_: RuntimeException) { null }
+                    CaptureTiming.mark("DY.controlsEnd")
+                    preparedDark = dark
+                }
+            }
+        }
+    }
+
+    fun hideProcessing() {
+        ball?.silence()
+        val previous = processing
+        processing = null
+        preparedControls = null
+        previous?.let(::removeWindow)
+    }
+
+    fun finishProcessing(restoreBall: Boolean) {
+        hideProcessing()
+        if (restoreBall && ball?.isAttachedToWindow == true) ball?.restoreAfterCapture() else hideBall()
     }
 
     fun dismissConfirmation() {
         confirmation?.let {
             if (Build.VERSION.SDK_INT >= 33) backCallback?.let { callback -> it.findOnBackInvokedDispatcher()?.unregisterOnBackInvokedCallback(callback) }
-            if (it.isAttachedToWindow) windows.removeViewImmediate(it)
+            removeWindow(it)
         }
         backCallback = null
+        restyleConfirmation = null
+        submitUnchanged = null
         confirmation = null; confirmationLayout = null
     }
 
-    fun hideAll() { hideBall(); dismissConfirmation() }
+    fun hideAll() { stalledBallRetry.reset(); hideBall(); hideProcessing(); dismissConfirmation() }
+
+    /** Called on the main thread by the notification action for this review. */
+    fun confirmUnchangedReview(original: FloatingCaptureReview): Boolean = submitUnchanged?.invoke(original) == true
 
     fun configurationChanged() {
-        if (ball != null) { hideBall(); showBall() }
+        ball?.let {
+            if (it.isEnabled) {
+                hideBall()
+                showBall()
+            } else {
+                val previous = processing
+                it.refitDuringCapture()
+                if (previous != null) it.doOnPreDraw { handle ->
+                    if (ball === handle && processing === previous) { hideProcessing(); showProcessing() }
+                }
+            }
+        }
+        if (restyleConfirmation != null && confirmationDark != darkTheme()) {
+            restyleConfirmation?.invoke()
+            return
+        }
         confirmation?.let { view -> confirmationLayout?.let { layout ->
-            val bounds = screen(); layout.width = (bounds.width - bounds.left - bounds.right - dp(24)).coerceAtLeast(1)
-            layout.height = (bounds.height - bounds.top - bounds.bottom - dp(32)).coerceIn(1, dp(640))
+            val bounds = screen(); layout.width = (bounds.width - bounds.left - bounds.right - dp(24)).coerceIn(1, dp(480))
             windows.updateViewLayout(view, layout)
         } }
     }
 
-    fun showConfirmation(review: FloatingCaptureReview, cancel: () -> Unit, save: (FloatingCaptureReview) -> Unit) {
+    fun showConfirmation(review: FloatingCaptureReview, cancel: () -> Unit,
+                         save: (FloatingCaptureReview, FloatingCaptureSubmission) -> Unit) {
+        val dark = darkTheme()
+        val controls = preparedControls?.takeIf { preparedDark == dark }
         hideAll()
-        val card = object : LinearLayout(context) {
-            override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-                if (event.keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) { cancel(); return true }
-                return super.dispatchKeyEvent(event)
-            }
-        }.apply {
-            orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(20), dp(20), dp(16))
-            background = background(Color.rgb(248, 250, 247), 24)
-            isFocusableInTouchMode = true
-        }
-        fun label(text: String, size: Float = 13f, color: Int = muted) = TextView(context).apply {
-            this.text = text; textSize = size; setTextColor(color)
-            setPadding(0, dp(10), 0, dp(6))
-        }
-        card.addView(label("确认这笔记账", 22f, ink).apply { typeface = Typeface.DEFAULT_BOLD; setPadding(0, 0, 0, dp(4)) })
-        card.addView(label("修改后点一次确认，即可回到当前页面。", 12f).apply { setPadding(0, 0, 0, dp(10)) })
-        val fields = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-        val scroll = ScrollView(context).apply { isFillViewport = false; addView(fields) }
-        card.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
-        fun input(title: String, value: String, type: Int): EditText {
-            fields.addView(label(title))
-            return EditText(context).apply {
-                setText(value); textSize = 16f; setTextColor(ink); setHintTextColor(muted)
-                inputType = type; setSingleLine(true); setPadding(dp(12), dp(9), dp(12), dp(9))
-                background = background(Color.WHITE, 12, true)
-                fields.addView(this, LinearLayout.LayoutParams(-1, dp(46)))
-            }
-        }
-        fun spinner(title: String, values: List<String>): Spinner {
-            fields.addView(label(title))
-            return Spinner(context).apply {
-                background = background(Color.WHITE, 12, true)
-                adapter = ArrayAdapter(context, android.R.layout.simple_spinner_item, values).also {
-                    it.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        confirmationDark = dark
+        val context = controls?.context ?: themedContext(dark)
+        val app = serviceContext.applicationContext as DawnYewApplication
+        CaptureTiming.mark("DY.formBuildBegin")
+        val card = FloatingReviewForm(context, review, dark, app.environment::localNow, cancel,
+            controls ?: FloatingReviewForm.Controls(context), save)
+        CaptureTiming.mark("DY.formBuildEnd")
+        // Keep the host's frame stable. Fit the content to the actual IME overlap ourselves;
+        // fitting the window frame to the IME on its own can clip a landscape surface while
+        // its native children still have their previous height.
+        val host = object : ObservedFrame(context) {
+            var keyboardOverlap = 0
+            private var firstDraw = true
+
+            override fun dispatchDraw(canvas: Canvas) {
+                if (firstDraw && CaptureTiming.enabled && isHardwareAccelerated) {
+                    viewTreeObserver.registerFrameCommitCallback { CaptureTiming.mark("DY.formFrameCommitted") }
                 }
-                fields.addView(this, LinearLayout.LayoutParams(-1, dp(46)))
-            }
-        }
-        val amount = input("金额（元）", review.draft.amount, InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL)
-        amount.filters = arrayOf(InputFilter.LengthFilter(12))
-        val direction = spinner("收支方向", listOf("请选择收支方向", "支出", "收入"))
-        direction.setSelection(when (review.draft.direction) { Direction.EXPENSE -> 1; Direction.INCOME -> 2; null -> 0 })
-        val ledgers = review.ledgers.filter { !it.archived }
-        val ledger = spinner("账本", ledgers.map { it.name }.ifEmpty { listOf("没有可用账本") })
-        ledger.setSelection(ledgers.indexOfFirst { it.id == review.ledgerId }.coerceAtLeast(0))
-        val category = spinner("分类", listOf("请选择收支方向"))
-        var visibleCategories = emptyList<Category>()
-        fun selectedDirection(): Direction? = when (direction.selectedItemPosition) { 1 -> Direction.EXPENSE; 2 -> Direction.INCOME; else -> null }
-        fun updateCategories() {
-            val previousId = visibleCategories.getOrNull(category.selectedItemPosition)?.id ?: review.categoryId
-            val ledgerId = ledgers.getOrNull(ledger.selectedItemPosition)?.id
-            visibleCategories = review.categories.filter { it.enabled && it.ledgerId == ledgerId && it.direction == selectedDirection() }.sortedBy { it.sortOrder }
-            category.adapter = ArrayAdapter(context, android.R.layout.simple_spinner_item,
-                visibleCategories.map { it.name }.ifEmpty { listOf(if (selectedDirection() == null) "请选择收支方向" else "自动创建截图记账分类") }).also {
-                it.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
-            }
-            category.setSelection(visibleCategories.indexOfFirst { it.id == previousId }.coerceAtLeast(0))
-        }
-        val changed = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) = updateCategories()
-            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
-        }
-        direction.onItemSelectedListener = changed; ledger.onItemSelectedListener = changed; updateCategories()
-        val occurrence = input("时间（年-月-日 时:分:秒）", review.draft.occurrence.ifBlank { review.capturedAt }.replace('T', ' '),
-            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS)
-        val note = input("备注", review.draft.note, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES)
-        note.filters = arrayOf(InputFilter.LengthFilter(500))
-        if (review.draft.warnings.isNotEmpty()) fields.addView(label(review.draft.warnings.joinToString("\n"), 12f))
-        val validationMessage = label("", 12f, Color.rgb(160, 62, 48)).apply { visibility = View.GONE }
-        card.addView(validationMessage)
-        val actions = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(12), 0, 0) }
-        fun action(title: String, primary: Boolean, onClick: () -> Unit) = Button(context).apply {
-            text = title; textSize = 15f; isAllCaps = false; minHeight = 0; minimumHeight = 0
-            setTextColor(if (primary) Color.WHITE else ink); background = background(if (primary) brand else Color.rgb(233, 239, 234), 14)
-            setOnClickListener { onClick() }
-        }
-        actions.addView(action("取消", false, cancel), LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(10) })
-        var submitted = false
-        actions.addView(action("确认记账", true) {
-            if (!submitted) {
-                try {
-                    val amountText = amount.text.toString().trim(); Money.parse(amountText)
-                    val chosenDirection = selectedDirection() ?: error("请选择收支方向")
-                    val chosenLedger = ledgers.getOrNull(ledger.selectedItemPosition) ?: error("请先创建一个可用账本")
-                    val chosenCategory = visibleCategories.getOrNull(category.selectedItemPosition)
-                    val timeText = occurrence.text.toString().trim().replace(' ', 'T').let { if (it.length == 16) "$it:00" else it }
-                    validateOccurrence(timeText)
-                    submitted = true
-                    save(review.copy(ledgerId = chosenLedger.id, categoryId = chosenCategory?.id,
-                        draft = review.draft.copy(amount = amountText, direction = chosenDirection, occurrence = timeText, note = note.text.toString().trim())))
-                } catch (failure: Exception) {
-                    submitted = false; validationMessage.text = failure.message ?: "请检查填写的信息"; validationMessage.visibility = View.VISIBLE
+                super.dispatchDraw(canvas)
+                if (firstDraw) {
+                    firstDraw = false
+                    CaptureTiming.mark("DY.formDrawn")
                 }
             }
-        }, LinearLayout.LayoutParams(0, dp(48), 1f))
-        card.addView(actions)
+
+            fun applyIme(insets: WindowInsets) {
+                val overlap = insets.getInsets(WindowInsets.Type.ime()).bottom
+                if (keyboardOverlap != overlap) {
+                    keyboardOverlap = overlap
+                    requestLayout()
+                }
+            }
+
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val height = MeasureSpec.getSize(heightMeasureSpec)
+                val available = (height - keyboardOverlap).coerceAtLeast(1)
+                val compact = available < dp(240)
+                val margin = if (compact) 0 else dp(8)
+                setPadding(0, margin, 0, (height - available) + margin)
+                card.fit(compact)
+                super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+            }
+        }
+        host.addView(card, FrameLayout.LayoutParams(-1, -2, Gravity.CENTER))
+        host.setOnApplyWindowInsetsListener { _, insets -> host.applyIme(insets); insets }
+        host.setWindowInsetsAnimationCallback(object : WindowInsetsAnimation.Callback(
+            WindowInsetsAnimation.Callback.DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+            override fun onProgress(insets: WindowInsets, runningAnimations: MutableList<WindowInsetsAnimation>): WindowInsets {
+                host.applyIme(insets)
+                return insets
+            }
+        })
         val bounds = screen()
-        val layout = WindowManager.LayoutParams((bounds.width - bounds.left - bounds.right - dp(24)).coerceAtLeast(1),
-            (bounds.height - bounds.top - bounds.bottom - dp(32)).coerceIn(1, dp(640)), WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+        val layout = WindowManager.LayoutParams((bounds.width - bounds.left - bounds.right - dp(24)).coerceIn(1, dp(480)),
+            WindowManager.LayoutParams.MATCH_PARENT,
+            if (serviceContext is android.app.Activity) WindowManager.LayoutParams.TYPE_APPLICATION_ATTACHED_DIALOG
+            else WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_DIM_BEHIND or WindowManager.LayoutParams.FLAG_SECURE, PixelFormat.TRANSLUCENT).apply {
+            if (serviceContext is android.app.Activity) token = serviceContext.window.decorView.windowToken
             gravity = Gravity.CENTER; dimAmount = .24f
-            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN
+            setFitInsetsTypes(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING or WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN
             title = "DawnYew 记账确认"
         }
-        windows.addView(card, layout); confirmation = card; confirmationLayout = layout; card.requestFocus()
+        restyleConfirmation = { showConfirmation(card.snapshot(), cancel, save) }
+        CaptureTiming.mark("DY.addFormBegin")
+        windows.addView(host, layout); confirmation = host; confirmationLayout = layout; card.requestFocus()
+        submitUnchanged = card::submit
         if (Build.VERSION.SDK_INT >= 33) {
-            val callback = OnBackInvokedCallback { cancel() }
+            val callback = OnBackInvokedCallback { card.back() }
             backCallback = callback
             card.findOnBackInvokedDispatcher()?.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback)
         }
     }
 }
+
+internal fun FloatingCaptureReview.matchesNotification(original: FloatingCaptureReview): Boolean =
+    requestId == original.requestId && datasetId == original.datasetId && contentVersion == original.contentVersion &&
+        ledgerId == original.ledgerId && categoryId == original.categoryId &&
+        draft.direction == original.draft.direction && draft.amount == original.draft.amount &&
+        draft.occurrence == original.draft.occurrence && draft.note == original.draft.note

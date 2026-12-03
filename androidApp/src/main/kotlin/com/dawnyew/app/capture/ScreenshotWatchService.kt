@@ -170,7 +170,7 @@ internal class ScreenshotWatchService : Service() {
                             catch (cancelled: CancellationException) { throw cancelled }
                             catch (_: Exception) { null }
                         requireAccess(access)
-                        if (result?.draft != null && SystemClock.elapsedRealtime() < window.expiresAtElapsed) {
+                        if (result != null && (result.draft != null || result.deferred != null) && SystemClock.elapsedRealtime() < window.expiresAtElapsed) {
                             val token = CaptureRuntime.offer(this@ScreenshotWatchService, CapturePayload.Recognized(result), access.generation, access.deliveryEpoch) ?: continue
                             offered.entries.removeAll { SystemClock.elapsedRealtime() >= it.value }
                             offered[token] = SystemClock.elapsedRealtime() + 120_000

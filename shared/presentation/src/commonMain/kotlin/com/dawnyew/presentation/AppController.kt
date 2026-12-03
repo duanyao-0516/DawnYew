@@ -5,7 +5,9 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 
 data class AppUiState(val dataset:LedgerState?=null,val busy:Boolean=false,val message:String?=null,val savingPreference:Boolean=false)
-data class CaptureDraftUi(val amount:String="",val occurrence:String="",val note:String="",val warnings:List<String> = emptyList(),val supported:Boolean=true,val engineVersion:String?=null,val fingerprint:String?=null,val duplicateWarning:Boolean=false,val direction:Direction?=null)
+/** The occurrence keeps the recognized portion, from an empty value through a date, minutes or full seconds. */
+data class CaptureDraftUi(val amount:String="",val occurrence:String="",val note:String="",val warnings:List<String> = emptyList(),val supported:Boolean=true,val engineVersion:String?=null,val fingerprint:String?=null,val duplicateWarning:Boolean=false,val direction:Direction?=null,val autoBookEligible:Boolean=false,val timeCandidates:List<CaptureTimeCandidate> = emptyList(),val categoryHint:CaptureCategoryHint?=null,val timeWarnings:List<String> = emptyList(),
+    val merchant: String? = null)
 data class TemplateUi(val name:String,val reason:String)
 val billTemplates = com.dawnyew.protocol.TemplateRegistry.templates.map { TemplateUi(it.name,it.reason) }
 interface PlatformActions {
@@ -29,6 +31,8 @@ class AppController(val repository:LedgerRepository,val environment:DomainEnviro
     val sbti = SbtiController(currentPersonalityDataScope)
     val personalityTests = PersonalityTestsAccess(listOf(mbti, sbti))
     val finance = FinanceController(this, scope)
+    val deferred = DeferredController(this)
+    fun openDeferredCapture(draft: DeferredCaptureDraft) = deferred.open(draft)
     val dashboard = DashboardController(repository, scope)
     val recurring:RecurringCoordinator by lazy {RecurringCoordinator(this,scope)}
     private val mutableFinancialEditorOpen=MutableStateFlow(false)
@@ -171,8 +175,9 @@ class AppController(val repository:LedgerRepository,val environment:DomainEnviro
         var checkId:String?=null
         mutableEditor.update {current->
             if(current==null || current.operationId!=operationId) return@update current
-            fun categoryFor(ledgerId:String?,kind:EntryKind):String? {
-                val direction=if(kind==EntryKind.INCOME) Direction.INCOME else Direction.EXPENSE
+            fun categoryFor(ledgerId:String?,kind:EntryKind?):String? {
+                val direction=kind.categoryDirection ?: return null
+                current.capture?.let { return selectCaptureCategory(data.categories, ledgerId, direction, it.categoryHint, current.categoryId)?.id }
                 val available=data.categories.filter {it.ledgerId==ledgerId && it.direction==direction && it.enabled}
                 return current.categoryId?.takeIf {id->available.any {it.id==id}} ?: available.minWithOrNull(compareBy<Category> {it.sortOrder}.thenBy {it.id})?.id
             }
@@ -181,6 +186,17 @@ class AppController(val repository:LedgerRepository,val environment:DomainEnviro
                 is EditorChange.Note -> current.copy(note=change.value)
                 is EditorChange.Date -> current.copy(date=change.value)
                 is EditorChange.Time -> current.copy(time=change.value)
+                is EditorChange.CaptureTime -> {
+                    val capture = current.capture
+                    val item = change.value
+                    if (capture == null || item !in capture.timeCandidates) current
+                    else {
+                        val suggested = current.timeCompletion(item)?.occurrence
+                        current.copy(date = suggested?.substringBefore('T') ?: item.date.orEmpty(),
+                            time = suggested?.substringAfter('T') ?: item.time.orEmpty(), selectedCaptureTime = item,
+                            capture = capture.copy(autoBookEligible = false))
+                    }
+                }
                 is EditorChange.Kind -> if(current.kind==EntryKind.REFUND || change.value==EntryKind.REFUND) current else current.copy(kind=change.value,categoryId=categoryFor(current.ledgerId,change.value))
                 is EditorChange.Ledger -> if(current.kind==EntryKind.REFUND) current else current.copy(
                     ledgerId=change.value,categoryId=categoryFor(change.value,current.kind),
@@ -189,8 +205,8 @@ class AppController(val repository:LedgerRepository,val environment:DomainEnviro
                     projectId=current.projectId?.takeIf { data.writableDimension(it,change.value,DimensionKind.PROJECT) },
                     merchantId=current.merchantId?.takeIf { data.writableDimension(it,change.value,DimensionKind.MERCHANT) },
                     tagIds=current.tagIds.filter { data.writableDimension(it,change.value,DimensionKind.TAG) }.toSet())
-                is EditorChange.Category -> if(current.kind==EntryKind.REFUND) current else current.copy(categoryId=change.value)
-                is EditorChange.Confirmed -> if(current.duplicateCheckPending || current.duplicateCheckError!=null) current else current.copy(confirmed=change.value)
+                is EditorChange.Category -> if(current.kind==null || current.kind==EntryKind.REFUND) current else current.copy(categoryId=change.value)
+                is EditorChange.Confirmed -> if(current.kind==null || !current.canConfirmOccurrence || current.duplicateCheckPending || current.duplicateCheckError!=null) current else current.copy(confirmed=change.value)
                 is EditorChange.DuplicateAcknowledged -> if(current.duplicateCheckPending || current.duplicateCheckError!=null) current else current.copy(duplicateAcknowledged=change.value)
                 is EditorChange.Account -> if(change.value==null || data.writableAccount(change.value,current.ledgerId)) current.copy(accountId=change.value) else current
                 is EditorChange.Recorded -> current.copy(recorded=change.value)
@@ -199,13 +215,22 @@ class AppController(val repository:LedgerRepository,val environment:DomainEnviro
                 is EditorChange.Project -> if(change.value==null || data.writableDimension(change.value,current.ledgerId,DimensionKind.PROJECT)) current.copy(projectId=change.value) else current
                 is EditorChange.Merchant -> if(change.value==null || data.writableDimension(change.value,current.ledgerId,DimensionKind.MERCHANT)) current.copy(merchantId=change.value) else current
                 is EditorChange.Tags -> current.copy(tagIds=change.value.filter { data.writableDimension(it,current.ledgerId,DimensionKind.TAG) }.toSet())
+                is EditorChange.DeferredOrder -> {
+                    if (current.kind != EntryKind.EXPENSE || current.editId != null || !current.recorded) return@update current
+                    if (change.orderId != null && current.deferredMatches(data).none { it.id == change.orderId }) return@update current
+                    current.copy(deferredOrderId = change.orderId, deferredFinish = change.orderId != null && change.finish,
+                        deferredOrderReviewed = true, deferredDatasetId = data.datasetId, deferredReviewVersion = data.contentVersion)
+                }
             }
             if(next==current) return@update current
+            val reviewed = if (next.deferredOrderReviewed && (next.amount != current.amount || next.date != current.date ||
+                next.ledgerId != current.ledgerId || next.kind != current.kind || next.recorded != current.recorded ||
+                next.merchantId != current.merchantId)) next.withoutDeferredChoice() else next
             val fieldChanged=change !is EditorChange.Confirmed && change !is EditorChange.DuplicateAcknowledged
             if(next.capture!=null && (next.amount!=current.amount || next.date!=current.date)) {
                 checkId=operationId
-                next.copy(dirty=true,confirmed=false,duplicateAcknowledged=false,duplicateCheckPending=true,duplicateCheckError=null)
-            } else next.copy(dirty=true,confirmed=if(fieldChanged && next.capture!=null) false else next.confirmed)
+                reviewed.copy(dirty=true,confirmed=false,duplicateAcknowledged=false,duplicateReviewVersion=null,duplicateCheckPending=true,duplicateCheckError=null)
+            } else reviewed.copy(dirty=true,confirmed=if(fieldChanged && next.capture!=null) false else next.confirmed)
         }
         checkId?.let {checkCaptureDuplicates(it,150)}
     }
@@ -248,13 +273,13 @@ class AppController(val repository:LedgerRepository,val environment:DomainEnviro
                 ensureActive()
                 val messages=buildList {
                     if(duplicates.hasSameImage) add("本机已有相同图片摘要的记录，请核对是否重复记账。")
-                    if(duplicates.hasSameDayAmount) add("本机已有同日同额的消费记录，可能是重复，也可能是另一笔真实消费。")
+                    if(duplicates.hasSameDayAmount) add("本机有同日同额的账目或待核通知，请核对是否另一笔交易。")
                     if(duplicates.hasDeletedMatch) add("匹配记录包含回收站内容，请先核对原记录。")
                 }
                 mutableEditor.update {current->
                     if(current?.operationId!=operationId) current else current.copy(
-                        capture=capture.copy(duplicateWarning=messages.isNotEmpty()),duplicateMessages=messages,
-                        duplicateCheckPending=false,duplicateCheckError=null,duplicateAcknowledged=false,
+                        capture=current.capture?.copy(duplicateWarning=messages.isNotEmpty()),duplicateMessages=messages,
+                        duplicateCheckPending=false,duplicateCheckError=null,duplicateAcknowledged=false,duplicateReviewVersion=duplicates.contentVersion,
                         confirmed=if(messages.isNotEmpty()) false else current.confirmed)
                 }
             } catch(cancelled:CancellationException) {throw cancelled}
@@ -274,6 +299,7 @@ class AppController(val repository:LedgerRepository,val environment:DomainEnviro
         personalityTests.suspendAccess()
         mutableTransientGeneration.update { it + 1 }
         finance.reset()
+        deferred.clearCapture()
         dashboard.reset()
         mutableFinancialEditorOpen.value=false
         clearEditor()
@@ -286,8 +312,18 @@ class AppController(val repository:LedgerRepository,val environment:DomainEnviro
     }
     fun saveEditor(keep: Boolean, onSuccess: () -> Unit) {
         val current = mutableEditor.value ?: return
+        val data = mutable.value.dataset ?: return
+        if (!current.deferredOrderReviewed && current.deferredMatches(data).isNotEmpty()) {
+            notify("请选择对应的待扣订单，或确认这是另一笔消费")
+            return
+        }
+        if (current.deferredOrderReviewed && (current.deferredDatasetId != data.datasetId || current.deferredReviewVersion != data.contentVersion)) {
+            mutableEditor.value = current.withoutDeferredChoice()
+            notify("账本已更新，请重新核对待扣订单")
+            return
+        }
         val command = try { current.command() } catch (e: DomainException) { notify(e.message); return }
-        perform(command, current.operationId) {
+        performOperation(command, current.operationId, savingPreference = false, expectedVersion = current.deferredReviewVersion) {
             if (mutableEditor.value?.operationId == current.operationId) {
                 mutableEditor.value = if (keep) mutable.value.dataset?.let { data ->
                     current.continuation(data, environment.id(), environment.localNow())
@@ -300,10 +336,12 @@ class AppController(val repository:LedgerRepository,val environment:DomainEnviro
         scope.launch { repository.state.collect { data ->
             if(data==null || mutable.value.dataset?.datasetId?.let {it!=data.datasetId}==true) {
                 personalityTests.synchronizeDataScope()
+                deferred.clearCapture()
                 clearQueries(); finance.reset(); dashboard.reset(); mutableTransientGeneration.update { it + 1 }
             }
-            mutable.update { it.copy(dataset=data) }
             if(data!=null && navigationDatasetId!=data.datasetId) {clearQueuedPreferences();restoreNavigationPreferences(data)}
+            // Immediate observers can consume an external navigation request as soon as the dataset is ready.
+            mutable.update { it.copy(dataset=data) }
             if(data!=null) {finance.refreshLoaded(); dashboard.refreshLoaded()}
         } }
         scope.launch { repository.pendingOperation.collect { mutablePendingOperation.value=it } }
@@ -328,23 +366,62 @@ class AppController(val repository:LedgerRepository,val environment:DomainEnviro
     }
     fun perform(command:Command,operationId:String=environment.id(),onSuccess:(List<String>)->Unit={}):Job? =
         performOperation(command,operationId,savingPreference=false,onSuccess=onSuccess)
+    fun reviewNotification(datasetId: String, version: Long, action: NotificationAction, onSuccess: (List<String>) -> Unit): Job? {
+        val state = mutable.value.dataset ?: return null
+        val candidateId = when (action) {
+            is NotificationAction.Book -> action.candidateId
+            is NotificationAction.Link -> action.candidateId
+            else -> null
+        }
+        val candidate = state.notificationCandidates.find { it.id == candidateId }
+        val existing = (action as? NotificationAction.Link)?.let { link -> state.entries.find { it.id == link.targetId } }
+        val book = action as? NotificationAction.Book
+        if (candidate != null && state.deferredLinks.none { it.entryId == existing?.id } &&
+            state.deferredNotificationMatches(candidate, book?.ledgerId ?: existing?.ledgerId, book?.amountMinor ?: existing?.amountMinor,
+                book?.occurrence ?: existing?.occurrence).isNotEmpty()) {
+            notify("请选择对应的待扣订单，或确认这是另一笔消费")
+            return null
+        }
+        return performVersioned(Command.Notification(datasetId, action), datasetId, version, onSuccess)
+    }
+
+    fun reviewNotificationWithOrder(datasetId: String, version: Long, action: NotificationAction, orderId: String?,
+                                    finish: Boolean = false, onSuccess: (List<String>) -> Unit): Job? {
+        val notice = Command.Notification(datasetId, action)
+        val command = if (orderId == null) notice else Command.WithDeferredSettlement(datasetId, orderId, notice, finish)
+        return performVersioned(command, datasetId, version, onSuccess)
+    }
+
+    internal fun performVersioned(command: Command, datasetId: String, version: Long, onSuccess: (List<String>) -> Unit): Job? {
+        if (mutable.value.dataset?.datasetId != datasetId) { notify("账本已切换，请重新核对"); return null }
+        val generation = mutableTransientGeneration.value
+        return performOperation(command, environment.id(), savingPreference = false, expectedVersion = version) { ids ->
+            if (mutableTransientGeneration.value == generation && repository.state.value?.datasetId == datasetId) onSuccess(ids)
+        }
+    }
+
     internal fun performAutomatic(command:Command,operationId:String,onSuccess:(List<String>)->Unit):Job? =
         performOperation(command,operationId,savingPreference=true,verifyReceipt=true,onSuccess=onSuccess)
-    private fun performOperation(command:Command,operationId:String,savingPreference:Boolean,verifyReceipt:Boolean=false,onSuccess:(List<String>)->Unit):Job? {
+    private fun performOperation(command:Command,operationId:String,savingPreference:Boolean,verifyReceipt:Boolean=false,expectedVersion:Long?=null,onSuccess:(List<String>)->Unit):Job? {
         if(mutable.value.busy) return null
         val pending=mutablePendingOperation.value
         if(pending!=null && pending.operationId!=operationId) {notify("请先确认上次操作的保存结果");return null}
         mutable.update { it.copy(busy=true,savingPreference=savingPreference) }
         return scope.launch {
             try {
-                val ids=try {repository.execute(command,operationId)}
+                val ids=try {repository.execute(command,operationId,expectedVersion)}
                 catch(cancelled:CancellationException) {throw cancelled}
                 catch(error:Exception) {
                     repository.pendingOperation.value?.let {mutablePendingOperation.value=it}
+                    val entry = (if (command is Command.WithDeferredSettlement) command.booking else command) as? Command.SaveEntry
+                    if (error is DomainException && error.code == ErrorCode.CONFLICT && mutableEditor.value?.operationId == operationId) {
+                        mutableEditor.update { it?.withoutDeferredChoice() }
+                        if (entry?.originKind == OriginKind.OCR) retryCaptureDuplicateCheck()
+                    }
                     notify(if(error is DomainException) error.message else "操作未完成，请重试")
                     return@launch
                 }
-                val committed=PendingOperationRecovery(operationId,OperationOutcome(operationId,command::class.simpleName ?: "Command",ids))
+                val committed=PendingOperationRecovery(operationId,OperationOutcome(operationId,stableCommandType(command),ids))
                 if(verifyReceipt) {
                     val outcome=try {repository.lookupOperation(operationId)} catch(cancelled:CancellationException) {throw cancelled} catch(_:Exception) {null}
                     if(outcome!=committed.outcome) {

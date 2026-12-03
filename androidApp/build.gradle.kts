@@ -3,6 +3,13 @@ plugins {
     alias(libs.plugins.compose.compiler)
 }
 
+// Supply both values only for a package/signing certificate and review scenario registered with Xiaomi.
+val xiaomiAppId = providers.gradleProperty("dawnyewXiaomiAppId").orNull?.trim()?.takeIf { it.isNotEmpty() }
+val xiaomiReviewBusiness = providers.gradleProperty("dawnyewXiaomiReviewBusiness").orNull?.trim()?.takeIf { it.isNotEmpty() }
+require((xiaomiAppId == null) == (xiaomiReviewBusiness == null)) {
+    "Configure dawnyewXiaomiAppId and dawnyewXiaomiReviewBusiness together for the approved review scenario."
+}
+
 android {
     namespace = "com.dawnyew.app"
     compileSdk = 37
@@ -13,8 +20,12 @@ android {
         minSdk = 30
         targetSdk = 37
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        versionCode = 4
-        versionName = "0.1.3"
+        versionCode = 23
+        versionName = "0.1.22"
+        if (xiaomiAppId != null && xiaomiReviewBusiness != null) {
+            resValue("string", "xiaomi_island_app_id", xiaomiAppId)
+            resValue("string", "xiaomi_island_review_business", xiaomiReviewBusiness)
+        }
         ndk { abiFilters += providers.gradleProperty("dawnyewAbis").orElse("arm64-v8a").get().split(",") }
     }
     signingConfigs {
@@ -25,7 +36,10 @@ android {
             keyPassword = "android"
         }
     }
-    buildFeatures { compose = true }
+    buildFeatures {
+        compose = true
+        resValues = xiaomiAppId != null
+    }
     buildTypes {
         debug {
             // Device validation can coexist with a release installation and its private dataset.
@@ -40,6 +54,13 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+    }
+}
+
+if (xiaomiAppId != null) {
+    androidComponents.onVariants { variant ->
+        variant.sources.manifests.addStaticManifestFile("src/xiaomiIsland/AndroidManifest.xml")
+        variant.manifestPlaceholders.put("xiaomiIslandDebug", (variant.buildType == "debug").toString())
     }
 }
 

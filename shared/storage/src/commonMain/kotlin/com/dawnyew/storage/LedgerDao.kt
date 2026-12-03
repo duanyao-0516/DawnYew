@@ -12,6 +12,23 @@ interface LedgerDao {
     @Insert suspend fun insertSourceIdentityRows(rows: List<SourceIdentityRow>)
     @Insert suspend fun insertImportBatchRows(rows: List<ImportBatchRow>)
     @Insert suspend fun insertImportMemberRows(rows: List<ImportMemberRow>)
+    @Insert suspend fun insertDeferredOrders(rows: List<DeferredOrderRow>)
+    @Insert suspend fun insertDeferredLinks(rows: List<DeferredLinkRow>)
+    @Upsert suspend fun upsertDeferredOrders(rows: List<DeferredOrderRow>)
+    @Upsert suspend fun upsertDeferredLinks(rows: List<DeferredLinkRow>)
+    @Query("SELECT * FROM deferred_orders ORDER BY position") suspend fun deferredOrders(): List<DeferredOrderRow>
+    @Query("SELECT * FROM deferred_links ORDER BY position") suspend fun deferredLinks(): List<DeferredLinkRow>
+    @Query("DELETE FROM deferred_orders WHERE id IN (:ids)") suspend fun deleteDeferredOrders(ids: List<String>)
+    @Query("DELETE FROM deferred_links WHERE entryId IN (:ids)") suspend fun deleteDeferredLinks(ids: List<String>)
+    @Insert suspend fun insertNotificationRows(rows: List<NotificationCandidateRow>)
+    @Upsert suspend fun upsertNotificationRows(rows: List<NotificationCandidateRow>)
+    @Query("SELECT * FROM notification_candidates ORDER BY position") suspend fun notificationRows(): List<NotificationCandidateRow>
+    @Query("DELETE FROM notification_candidates WHERE id IN (:ids)") suspend fun deleteNotificationRows(ids: List<String>)
+    @Query("SELECT * FROM notification_reference_claims ORDER BY scopeKey") suspend fun notificationClaims(): List<NotificationReferenceClaimRow>
+    @Query("DELETE FROM notification_reference_claims WHERE scopeKey IN (:keys)") suspend fun deleteNotificationClaims(keys: List<String>)
+    @Upsert suspend fun upsertNotificationClaims(rows: List<NotificationReferenceClaimRow>)
+    @Query("INSERT INTO notification_reference_claims(scopeKey,candidateId) VALUES(:key,:candidateId) ON CONFLICT(scopeKey) DO UPDATE SET candidateId = min(candidateId, excluded.candidateId)")
+    suspend fun stageNotificationClaim(key: String, candidateId: String)
     @Insert suspend fun insertPreferenceRows(rows: List<PreferenceRow>)
 
     @RawQuery

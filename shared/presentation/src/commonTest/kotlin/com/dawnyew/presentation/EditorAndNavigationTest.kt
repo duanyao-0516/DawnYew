@@ -69,7 +69,7 @@ class EditorAndNavigationTest {
     }
 
     @Test fun captureKeepsOriginUntilExplicitConfirmedSave() {
-        val draft = EditorDraft.create(state, "operation", "2026-10-18T12:00:00", "l1", capture = CaptureDraftUi("12.34", engineVersion = "engine", fingerprint = "fingerprint"))
+        val draft = EditorDraft.create(state, "operation", "2026-10-18T12:00:00", "l1", capture = CaptureDraftUi("12.34", "2026-10-17T10:22:18", engineVersion = "engine", fingerprint = "fingerprint", direction = Direction.EXPENSE))
         val command = draft.copy(confirmed = true).command() as Command.SaveEntry
         assertEquals(OriginKind.OCR, command.originKind)
         assertEquals("fingerprint", command.captureFingerprint)

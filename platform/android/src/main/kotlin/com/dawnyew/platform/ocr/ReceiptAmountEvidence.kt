@@ -1,0 +1,247 @@
+package com.dawnyew.platform.ocr
+
+import com.dawnyew.core.Direction
+import com.dawnyew.core.Money
+import com.dawnyew.core.OcrTextBlock
+
+/** What money is printed for this transaction. Independent of whether the transaction settled. */
+internal data class ReceiptAmountEvidence(
+    val resolution: Resolution,
+    val minor: Long?,
+    val direction: Direction?,
+    val source: Source?,
+    val summary: List<OcrTextBlock>,
+    val excludedBlocks: Set<OcrTextBlock>,
+    val orderSummary: Boolean,
+    val printedSigns: Set<Direction>,
+) {
+    enum class Resolution { INSUFFICIENT, UNIQUE, CONFLICT }
+    enum class Source { PAID, RECEIVED, PAYMENT_SUMMARY, ORDER_TENDER, TENDER_BREAKDOWN }
+
+    private data class Field(val minor: Long, val direction: Direction, val source: Source, val row: Row,
+        val isTotal: Boolean = false, val sign: Direction? = null)
+    private data class Row(val blocks: List<OcrTextBlock>) {
+        val text = blocks.joinToString(" ") { it.text.trim() }
+        val clear = blocks.all { it.confidence in .85f..1f }
+        val top get() = blocks.minOf { it.top }
+        val bottom get() = blocks.maxOf { it.bottom }
+        val left get() = blocks.minOf { it.left }
+        val right get() = blocks.maxOf { it.right }
+    }
+
+    companion object {
+        private val OcrTextBlock.top get() = polygon.minOfOrNull { it.y } ?: Float.NaN
+        private val OcrTextBlock.bottom get() = polygon.maxOfOrNull { it.y } ?: Float.NaN
+        private val OcrTextBlock.left get() = polygon.minOfOrNull { it.x } ?: Float.NaN
+        private val OcrTextBlock.right get() = polygon.maxOfOrNull { it.x } ?: Float.NaN
+
+        private const val PAID = "实际支付金额|实际付款金额|本次扣款金额|实际支付|实际付款|实付合计|实付总额|实付金额|实付款|支付金额|付款金额|扣款金额|支出金额|实付|支出"
+        private const val RECEIVED = "实际到账金额|实际收款金额|实际到账|实际收款|实收金额|实收款|实收|收款金额|到账金额|入账金额|收入金额|已收款|收入"
+        private const val TOTAL = "订单总价|订单合计|订单金额|总金额|总价|合计|总额"
+        private const val OTHER = "预计实付(?:款|金额)?|优惠后实付价?|实付价|待扣(?:款)?金额|待扣款|待支付金额|待付金额|应付(?:款|金额)?|商品总价|商品金额|商品价格|到手价?|标价|原价|现价|单价|小计|共减|(?:共|总|店铺|平台)?优惠(?:券|金额)?|折扣|立减|抵扣|减免|红包|积分|运费|配送费|服务费|手续费|(?:找零|应找)(?:金额)?|(?:账户|可用|剩余)?余额"
+        private const val CURRENCY = "(?:人民币|[￥¥])"
+        private const val NUMBER = "(?:[1-9]\\d{0,2}(?:,\\d{3})+|0|[1-9]\\d{0,11})(?:\\.\\d{1,2})?"
+        private val money = Regex("""(?:[+−-]\s*)?(?:$CURRENCY\s*)?(?:[+−-]\s*)?($NUMBER)\s*元?""")
+        private val words = Regex("""($OTHER)|($PAID)|($RECEIVED)|($TOTAL)""")
+        private val fieldPrefix = Regex("""(?:本次|本单|订单|商品|人民币|共\s*[1-9]\d{0,2}\s*(?:份|件))?""")
+        private val comparableTotal = Regex("""(?:共\s*[1-9]\d{0,2}\s*(?:份|件)\s*)?(?:总价|合计|订单总价|订单合计)\s*[:：]?\s*$CURRENCY\s*($NUMBER)\s*元?""")
+        private val method = Regex("""(?:支付|付款)(?:方式|明细)\s*[:：]?\s*""")
+        private val tender = Regex("""(?:扫码(?:支)?付(?:款)?\s*[-－]\s*(?:三方?|第三方)\s*[-－]\s*)?(?:微信(?:支付)?|支付宝(?:支付)?|银行卡(?:支付)?|京东支付|云闪付|现金|数字人民币)\s*[:：]?\s*$CURRENCY\s*($NUMBER)\s*元?""")
+        private val channel = Regex("""(?:[\p{IsHan}]{2,8}支付|支付宝|云闪付)\s*[:：]?\s*(?=$CURRENCY)""")
+        private val summaryTail = Regex("""(?:[,，]\s*)?(?:共|已|总)?(?:优惠|节省|立减)\s*[:：]?\s*$CURRENCY\s*$NUMBER\s*元?""")
+        private val unsupportedChannel = Regex("""预计|应付|待付|代付|立即|确认|模拟|最高|推荐|补贴|可用|活动|申请|取消|去支付""")
+        private val receiptHeading = Regex("""[<〈‹←]?\s*(?:订单详情|账单详情|交易详情|支付成功|付款成功|收款成功)""")
+        private val reference = Regex("""(订单(?:编号|号)|交易(?:单号|编号))\s*[:：]?\s*([A-Za-z0-9-]{8,48})\s*(?:[|丨｜]?\s*复制)?""")
+        private val success = setOf("支付成功", "付款成功", "扣款成功")
+        private val bareValue = Regex("""(?:[￥¥]|人民币|[+−-]|\d).*""")
+        private val itemPrices = setOf("到手", "到手价", "实付价", "商品价格", "标价", "原价", "单价")
+        private val notMoneyField = Regex("""^(?:时间|日期|方式|状态|成功|失败|规则|须知|说明|记录|管理)""")
+        private val actualLabel = Regex("""(?:$PAID|$RECEIVED)\s*[:：]?""")
+        private val breakdown = Regex("""^(?:共减|(?:共|总)?优惠|立减|合计|总额)""")
+
+        fun read(blocks: List<OcrTextBlock>, promotions: Set<OcrTextBlock> = ReceiptBodyRegions.promotions(blocks)): ReceiptAmountEvidence {
+            val excluded = promotions.toMutableSet()
+            val body = blocks.filterNot { it in promotions }
+            val checkout = ReceiptTenderBreakdown.read(body)
+            val rows = wrappedTotals(visualRows(body))
+            val fields = mutableListOf<Field>()
+            val summaries = mutableListOf<Pair<Row, Long?>>()
+            val tenders = mutableListOf<Pair<Row, Long?>>()
+            val headings = rows.flatMap { it.blocks }.filter { it.confidence in .85f..1f && it.text.trim() in success }
+            var damaged = false
+            for ((index, row) in rows.withIndex()) {
+                if (checkout != null && row.blocks.any { it in checkout.row }) {
+                    excluded += row.blocks
+                    continue
+                }
+                val text = row.text.trim()
+                if (isStatusHeading(text)) continue
+                val tenderLabel = method.find(text)?.takeIf { it.range.first == 0 }
+                if (tenderLabel != null) {
+                    val value = text.substring(tenderLabel.range.last + 1).trim()
+                    if (value.contains('￥') || value.contains('¥') || value.contains("人民币")) {
+                        tenders += row to tender.matchEntire(value)?.let { minor(it.groupValues[1]) }?.takeIf { row.clear }
+                        excluded += row.blocks
+                    }
+                    continue
+                }
+                val cart = comparableTotal.matchEntire(text)
+                if (cart != null) summaries += row to minor(cart.groupValues[1])?.takeIf { row.clear }
+
+                val markers = words.findAll(text).toList()
+                val gateway = channel.find(text)?.takeIf { it.range.first == 0 && markers.firstOrNull()?.range?.first != 0 }
+                if (gateway != null) {
+                    excluded += row.blocks
+                    val body = text.substring(gateway.range.last + 1)
+                    val token = money.find(body)?.takeIf { it.range.first == 0 }
+                    val tail = token?.let { body.substring(it.range.last + 1).trim() }
+                    val anchor = headings.singleOrNull { it.bottom <= row.top && row.top - it.bottom <= 3 * (it.bottom - it.top) &&
+                        minOf(it.right, row.right) > maxOf(it.left, row.left) }
+                    val value = token?.takeIf { row.clear && !unsupportedChannel.containsMatchIn(gateway.value) &&
+                        anchor != null && (tail.isNullOrEmpty() || summaryTail.matches(tail)) }?.let { minor(it.groupValues[1]) }
+                    if (value == null) damaged = true else fields += Field(value, Direction.EXPENSE, Source.PAYMENT_SUMMARY, row)
+                    continue
+                }
+
+                if (markers.isEmpty()) {
+                    // A named item with a separate price cell is detail, even if a success
+                    // badge is visible elsewhere on the screen.
+                    val neutralAmount = row.blocks.any { b -> b.confidence in .85f..1f &&
+                        PaymentScreenshotParser.billAmountLabel.matches(b.text.trim()) }
+                    if (!neutralAmount && row.blocks.size > 1 && row.blocks.any { b -> b.text.any(Char::isLetter) } &&
+                        row.blocks.any { b -> money.matches(b.text.trim()) }) excluded += row.blocks
+                    continue
+                }
+                if (!fieldPrefix.matches(text.substring(0, markers.first().range.first).trim())) {
+                    // e.g. a promotional "预估到手价" or words embedded in a product name.
+                    if (text.any(Char::isDigit)) excluded += row.blocks
+                    continue
+                }
+                var pending: Source? = null
+                if (markers.first().groups[2] != null && markers.count { it.groups[4] != null } > 1) damaged = true
+                for ((i, marker) in markers.withIndex()) {
+                    val raw = text.substring(marker.range.last + 1, markers.getOrNull(i + 1)?.range?.first ?: text.length)
+                    val segment = raw.trim(' ', '：', ':', ',', '，', '>', '›', '〉').removePrefix("（元）").removePrefix("(元)").trim()
+                    if (notMoneyField.containsMatchIn(segment)) continue
+                    val role = when {
+                        marker.groups[2] != null -> Source.PAID
+                        marker.groups[3] != null -> Source.RECEIVED
+                        marker.groups[4] != null -> pending
+                        else -> null
+                    }
+                    if (role == null) {
+                        excluded += row.blocks
+                        // An item can print a sale price and the crossed-out list price
+                        // immediately beneath it, in its own number-only cell.
+                        if (markers.size == 1 && (segment.isEmpty() || marker.value in itemPrices))
+                            adjacentValue(row, rows.getOrNull(index + 1))?.let { excluded += it.blocks }
+                        continue
+                    }
+                    val next = if (segment.isEmpty() && markers.size == 1) adjacentValue(row, rows.getOrNull(index + 1)) else null
+                    if (segment.isEmpty() && next == null && i == 0 && markers.size > 1) {
+                        pending = role
+                        continue
+                    }
+                    val printed = next?.text?.trim() ?: segment
+                    val value = money.matchEntire(printed)?.let { minor(it.groupValues[1]) }
+                    if (value == null || !row.clear || next?.clear == false) damaged = true
+                    else fields += Field(value, if (role == Source.PAID) Direction.EXPENSE else Direction.INCOME, role,
+                        if (next == null) row else Row(row.blocks + next.blocks),
+                        isTotal = marker.groups[4] != null || marker.value in setOf("实付合计", "实付总额"), sign = sign(printed))
+                    if (marker.groups[4] != null) pending = null
+                }
+                if (pending != null) damaged = true
+            }
+            if (tenders.isNotEmpty()) {
+                val tender = tenders.singleOrNull()
+                val total = summaries.singleOrNull()
+                val amount = tender?.second
+                if (tender == null || total == null || amount == null || total.second != amount || total.first.bottom > tender.first.top) damaged = true
+                else fields += Field(amount, Direction.EXPENSE, Source.ORDER_TENDER, total.first, isTotal = true)
+            }
+            val multipleReceipts = hasMultipleReceipts(rows, fields)
+            val distinct = fields.distinctBy { it.minor to it.direction }
+            val signedHeadlines = if (distinct.size == 1) rows.filter { row ->
+                row.clear && row.blocks.size == 1 && row.blocks.first() !in excluded && sign(row.text) != null &&
+                    headings.any { it.bottom <= row.top && row.top - it.bottom <= 2 * (it.bottom - it.top) &&
+                        minOf(it.right, row.right) > maxOf(it.left, row.left) }
+            }.mapNotNull { row -> money.matchEntire(row.text)?.let { match -> minor(match.groupValues[1])?.let { it to sign(row.text) } } } else emptyList()
+            val resolution = when {
+                damaged || multipleReceipts || distinct.size > 1 || signedHeadlines.any { it.first != distinct.single().minor } ||
+                    checkout != null && (checkout.netMinor == null || checkout.netMinor != distinct.singleOrNull()?.minor) -> Resolution.CONFLICT
+                distinct.isEmpty() -> Resolution.INSUFFICIENT
+                else -> Resolution.UNIQUE
+            }
+            val primary = fields.firstOrNull { it.source == Source.PAID || it.source == Source.RECEIVED } ?: fields.firstOrNull()
+            val resolved = primary.takeIf { resolution == Resolution.UNIQUE }
+            val source = if (checkout != null && resolved != null) Source.TENDER_BREAKDOWN else resolved?.source
+            return ReceiptAmountEvidence(resolution, resolved?.minor, resolved?.direction?.takeIf { source != Source.TENDER_BREAKDOWN }, source,
+                primary?.row?.blocks.orEmpty(), excluded, fields.any { it.isTotal },
+                fields.mapNotNull { it.sign }.toSet() + signedHeadlines.mapNotNull { it.second })
+        }
+
+        private fun sign(text: String): Direction? = when {
+            '+' in text -> Direction.INCOME
+            '-' in text || '−' in text -> Direction.EXPENSE
+            else -> null
+        }
+
+        private fun hasMultipleReceipts(rows: List<Row>, fields: List<Field>): Boolean {
+            if (fields.isEmpty()) return false
+            val references = rows.filter { it.clear }.mapNotNull { reference.matchEntire(it.text.trim()) }
+            if (references.groupBy { it.groupValues[1].take(2) }.values.any { group ->
+                    group.map { it.groupValues[2] }.distinct().size > 1
+                }) return true
+            val headings = rows.filter { row -> row.blocks.any { receiptHeading.matches(it.text.trim()) } }
+            return headings.withIndex().count { (index, heading) ->
+                val end = headings.getOrNull(index + 1)?.top ?: Float.POSITIVE_INFINITY
+                fields.any { it.row.top >= heading.bottom && it.row.bottom <= end }
+            } > 1
+        }
+
+        private fun minor(digits: String): Long? = runCatching { Money.parse(digits.replace(",", "")) }.getOrNull()
+
+        private fun adjacentValue(row: Row, next: Row?): Row? = next?.takeIf {
+            it.blocks.size == 1 && bareValue.matches(it.text.trim()) && it.top - row.bottom in 0f..((row.bottom - row.top) * 1.5f) &&
+                minOf(it.right, row.right) > maxOf(it.left, row.left)
+        }
+
+        // A standalone completion statement (e.g. 已收款) does not require a price.
+        // The same words followed by a colon or a value still declare an amount field.
+        private fun isStatusHeading(text: String) = words.matches(text) && ReceiptSettlementEvidence.isDirectionalStatus(text)
+
+        private fun wrappedTotals(rows: List<Row>): List<Row> {
+            val joined = mutableListOf<Row>()
+            var index = 0
+            while (index < rows.size) {
+                val anchor = rows[index++]
+                val parts = mutableListOf(anchor)
+                if (actualLabel.matches(anchor.text.trim()) && !isStatusHeading(anchor.text.trim())) {
+                    for (next in rows.subList(index, minOf(index + 2, rows.size))) {
+                        val previous = parts.last()
+                        if (!breakdown.containsMatchIn(next.text.trim()) || next.top - previous.bottom !in 0f..(previous.bottom - previous.top) ||
+                            minOf(next.right, previous.right) <= maxOf(next.left, previous.left)) break
+                        parts += next
+                        if (words.findAll(next.text).any { it.groups[4] != null }) break
+                    }
+                }
+                if (parts.size > 1 && words.findAll(parts.last().text).any { it.groups[4] != null }) {
+                    joined += Row(parts.flatMap { it.blocks })
+                    index += parts.size - 1
+                } else joined += anchor
+            }
+            return joined
+        }
+
+        private fun visualRows(blocks: List<OcrTextBlock>): List<Row> {
+            val grouped = mutableListOf<MutableList<OcrTextBlock>>()
+            for (block in blocks.sortedBy { (it.top + it.bottom) / 2 }) {
+                val last = grouped.lastOrNull()
+                if (last != null && last.all { PaymentScreenshotParser.sameRow(it, block) || PaymentScreenshotParser.sameRow(block, it) }) {
+                    last += block
+                } else grouped += mutableListOf(block)
+            }
+            return grouped.map { Row(it.sortedBy { b -> b.left }) }
+        }
+    }
+}

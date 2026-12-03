@@ -23,7 +23,7 @@ class FinancialBackupSchemaTest {
     @Test fun legacyCountsArePreservedWhileCandidateCountsAddZeros() {
         val counts=BackupProtocol.entityTypes(1).associateWith {if(it=="entries") 10L else 0L}
         val original=counts.toMap();val candidate=BackupProtocol.expectedCandidateCounts(1,counts)
-        assertEquals(original,counts);assertEquals(23,candidate.size);assertEquals(10L,candidate.getValue("entries"))
+        assertEquals(original,counts);assertEquals(BackupProtocol.entityTypes.toSet(),candidate.keys);assertEquals(10L,candidate.getValue("entries"))
         BackupProtocol.entityTypes.drop(9).forEach {assertEquals(0L,candidate.getValue(it))}
         assertFails {BackupProtocol.expectedCandidateCounts(1,counts+("accounts" to 0L))}
         assertFails {BackupProtocol.expectedCandidateCounts(99,counts)}

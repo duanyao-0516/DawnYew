@@ -1,0 +1,286 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="light">
+<title>DawnYew · 悬浮球调节器</title>
+<style>
+*{box-sizing:border-box}
+:root{--ink:#192c30;--muted:#51676a;--line:#d8e1de;--accent:#006d63;--paper:#fafbf8;font:16px/1.55 "Inter","PingFang SC","Microsoft YaHei",system-ui,sans-serif;color:var(--ink);background:#edf1ed}
+body{margin:0}
+button,input,textarea{font:inherit}
+button{cursor:pointer;color:inherit}
+button:focus-visible,input:focus-visible,textarea:focus-visible,summary:focus-visible{outline:3px solid #098e91;outline-offset:3px}
+button{border:1px solid var(--line);border-radius:9px;background:white;font-weight:600}
+button:active{filter:brightness(.96)}
+main{max-width:1050px;margin:auto;padding:24px clamp(14px,3.6vw,48px) 36px}
+header{display:flex;align-items:center;justify-content:space-between;padding-bottom:15px;border-bottom:1px solid #cdd8d1}
+.brand{display:flex;align-items:center;gap:9px;font-size:18px;font-weight:750;letter-spacing:-.045em}
+.brand-mark{position:relative;width:23px;height:23px;background:var(--accent);border-radius:50% 50% 50% 8%}
+.brand-mark:after{content:"";position:absolute;width:7px;height:13px;border:2px solid #e1f4cc;border-top:0;border-right:0;transform:rotate(-32deg);left:9px;top:3px}
+.version,.mono,output,.meta{font-variant-numeric:tabular-nums}
+.version{font:12px ui-monospace,monospace;color:var(--muted)}
+h1{font-size:clamp(26px,3vw,36px);margin:18px 0 15px;line-height:1.25;letter-spacing:-.06em}
+h2{font-size:18px;margin:0;line-height:1.4}
+.layout{display:grid;grid-template-columns:minmax(0,1.12fr) minmax(310px,.88fr);background:var(--paper);border:1px solid #cad7cf;border-radius:20px;overflow:hidden;box-shadow:0 6px 30px #263f3010}
+.stage{display:flex;flex-direction:column;position:relative;background-color:#dfe9e0;background-image:radial-gradient(#b5c7b8 .8px,transparent .9px);background-size:14px 14px;border-right:1px solid #c9d6ce;min-width:0;padding:14px}
+.toolbar,.row,.tools,.sides,.themes{display:flex;align-items:center}
+.toolbar{width:100%;justify-content:space-between;gap:8px}
+.themes,.sides{border:1px solid #bdcdc3;background:#eff4ee;border-radius:9px;padding:3px;gap:2px}
+.themes button,.sides button{background:transparent;border:0;border-radius:6px;min-height:32px;padding:4px 12px;font-size:13px;color:#486158}
+.themes button[aria-pressed=true],.sides button[aria-pressed=true]{background:#fff;color:#005b51;box-shadow:0 1px 4px #1a33271c}
+.expand{font-size:13px;padding:6px 10px;background:#f3f7f1;border-color:#bdcdc3}
+.mount{width:100%;height:clamp(436px,63vh,615px);position:relative;display:grid;place-items:center;overflow:hidden}
+.frame{position:relative;box-sizing:content-box;background:#162021;border:5px solid #222d2d;border-radius:32px;padding:1px;box-shadow:inset 0 0 0 1px #78908c,0 8px 15px #1d30292c}
+.viewport{position:relative;overflow:hidden;border-radius:26px;background:#f4f6f4}
+.phone{position:absolute;top:0;left:0;transform-origin:top left;--page:#f3f5f2;--card:#fff;--edge:#e6eae5;--txt:#203131;--sub:#63726d;--disc:#007f75;--face:#fff;color:var(--txt);background:var(--page);overflow:hidden;user-select:none}
+.phone.dark{--page:#171c1b;--card:#222926;--edge:#35413b;--txt:#eef4f0;--sub:#a4b4ac;--disc:#61dacc;--face:#003b35}
+.status{height:46px;display:flex;align-items:center;justify-content:space-between;padding:0 24px;color:var(--txt);font:bold 14px system-ui;letter-spacing:.02em;position:relative}
+.camera{position:absolute;left:50%;transform:translateX(-50%);width:14px;height:14px;border-radius:50%;background:#101417;box-shadow:inset 0 0 0 3px #242b2c}
+.signal{width:16px;height:12px;display:inline-block;background:linear-gradient(to right,transparent 20%,var(--page) 20% 28%,transparent 28% 46%,var(--page) 46% 54%,transparent 54% 72%,var(--page) 72% 80%,transparent 80%),var(--txt);clip-path:polygon(0 100%,0 82%,23% 82%,23% 61%,49% 61%,49% 35%,75% 35%,75% 6%,100% 6%,100% 100%)}
+.battery{display:inline-flex;vertical-align:1px;justify-content:center;width:23px;border:1px solid currentColor;border-radius:4px;font:bold 9px/12px system-ui;margin-left:6px}
+.appbar{height:48px;display:flex;align-items:center;font-size:19px;font-weight:650;gap:16px;padding:0 19px}
+.back{width:10px;height:10px;border-bottom:2px solid;border-left:2px solid;transform:rotate(45deg)}
+.receipt,.bill-settings{background:var(--card);border:1px solid var(--edge);border-radius:17px;margin:7px 12px 11px;padding:23px 20px}
+.shop{text-align:center;font-size:16px;font-weight:600}
+.shopicon{display:grid;place-items:center;width:48px;height:48px;border-radius:14px;color:#38513d;background:#deead6;margin:0 auto 12px}
+.shopicon b{position:relative;border:2px solid currentColor;border-radius:2px 2px 7px 7px;width:20px;height:14px}
+.shopicon b:after{content:"";position:absolute;right:-7px;top:0;width:6px;height:6px;border:2px solid;border-left:0;border-radius:0 5px 5px 0}
+.amount{text-align:center;font-size:43px;font-weight:700;letter-spacing:-.06em;line-height:1.25;margin:9px 0 3px}
+.paid{text-align:center;font-size:13px;color:var(--sub);margin-bottom:25px}
+.data{margin:0;padding-top:12px;border-top:1px solid var(--edge)}
+.data div,.bill-settings p{display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:42px;font-size:14px;margin:0}
+dt,.bill-settings span{color:var(--sub)}
+dd{margin:0}
+.bill-settings{padding:15px 20px}
+.bill-settings strong{font-size:15px}
+.navpill{position:absolute;width:102px;height:4px;border-radius:3px;bottom:8px;left:50%;transform:translateX(-50%);background:var(--txt);opacity:.65}
+#ball{position:absolute;z-index:2;overflow:hidden;touch-action:none;user-select:none;background:transparent;padding:0;border:0;border-radius:0;cursor:grab;color:var(--face);-webkit-tap-highlight-color:transparent}
+#ball:focus-visible{outline-offset:-2px}
+#ball.dragging{cursor:grabbing}
+.disc,.grip,.capture-icon{position:absolute;pointer-events:none}
+.disc{border-radius:50%;background:var(--disc);transform:translate(-50%,-50%);top:50%}
+.grip{top:50%;transform:translate(-50%,-50%);border-radius:3px;background:var(--face)}
+.capture-icon{width:50%;height:50%;left:50%;top:50%;transform:translate(-50%,-50%);fill:var(--face);display:none}
+.active-ball .capture-icon{display:block}
+.active-ball .grip{display:none}
+.opening .grip{display:block}
+.caption{text-align:center;font-size:12px;color:#435f50;margin:0}
+.quick-controls{display:none}
+.panel{background:var(--paper);padding:clamp(18px,2.5vw,32px);min-width:0}
+.row{justify-content:space-between;gap:12px}
+.intro{color:var(--muted);font-size:13px;margin:6px 0 17px}
+.slider{padding:14px 0 9px;border-top:1px solid var(--line)}
+.slider label,.dock-label{font-size:14px;font-weight:650}
+output{font:650 21px/1.2 "Inter",system-ui,sans-serif;color:var(--accent);font-variant-numeric:tabular-nums}
+output small{font-size:12px;font-weight:500}
+input[type=range]{display:block;width:100%;height:26px;margin:6px 0 0;cursor:pointer;accent-color:var(--accent)}
+.ends{display:flex;justify-content:space-between;font-size:11px;color:var(--muted)}
+.dock{padding:12px 0 16px}
+.sides{background:#f0f3ef}
+.tools{gap:8px;margin-top:10px;flex-wrap:wrap}
+.tools button{flex:1;white-space:nowrap;padding:8px 9px;font-size:13px}
+#reset{background:transparent}
+#copy{width:100%;padding:11px 12px;margin-top:14px;border:0;color:white;background:var(--accent);font-size:15px}
+summary{font-size:12px;color:var(--muted);cursor:pointer;margin-top:10px}
+textarea{width:100%;font:12px/1.55 ui-monospace,monospace;border:1px solid var(--line);border-radius:8px;padding:9px;margin-top:7px;resize:vertical}
+.feedback{margin:3px 0 0;color:var(--accent);font-size:12px;min-height:1.5em}
+body.enlarged{overflow:hidden}
+body.enlarged .stage{position:fixed;inset:0;z-index:10;border:0;padding:max(10px,env(safe-area-inset-top)) max(10px,env(safe-area-inset-right)) max(10px,env(safe-area-inset-bottom)) max(10px,env(safe-area-inset-left))}
+body.enlarged .mount{flex:1;height:auto;min-height:0}
+body.enlarged .caption{display:none}
+body.enlarged .quick-controls{display:flex;gap:18px;width:min(540px,100%);align-self:center;background:var(--paper);padding:7px 15px;border:1px solid var(--line);border-radius:11px}
+.quick-controls label{flex:1;font-size:12px;min-width:0}
+.quick-controls output{float:right;font-size:13px}
+.quick-controls input[type=range]{margin:0}
+@media(max-width:700px){main{padding:12px 10px 24px}header{padding-bottom:9px}h1{font-size:25px;margin:12px 0}.layout{display:block;border-radius:15px}.stage{border-right:0;border-bottom:1px solid var(--line);padding:8px 10px}.mount{height:clamp(220px,37svh,380px)}.panel{padding:16px}.slider{padding:8px 0}.intro{margin-bottom:12px}.dock{padding:8px 0}.caption{font-size:11px}.frame{border-width:3px;border-radius:19px}.viewport{border-radius:15px}}
+</style>
+</head>
+<body>
+<main>
+<header><div class="brand"><span class="brand-mark" aria-hidden="true"></span>DawnYew</div><span class="version">App 0.1.8</span></header>
+<h1>悬浮球调节器</h1>
+<div class="layout">
+<section class="stage" aria-label="模拟手机">
+  <div class="toolbar"><div class="themes" role="group" aria-label="模拟背景"><button type="button" id="light" aria-pressed="true">浅色账单</button><button type="button" id="dark" aria-pressed="false">深色账单</button></div><button class="expand" type="button" id="expand" aria-pressed="false">放大预览</button></div>
+  <div class="mount" id="mount"><div class="frame"><div class="viewport" id="viewport"><div class="phone" id="phone">
+    <div aria-hidden="true">
+      <div class="status"><span>10:24</span><i class="camera"></i><span><i class="signal"></i><i class="battery">82</i></span></div>
+      <div class="appbar"><i class="back"></i>账单详情</div>
+      <div class="receipt"><div class="shop"><div class="shopicon"><b></b></div>山野咖啡</div><div class="amount">−28.00</div><div class="paid">支付成功</div>
+        <dl class="data"><div><dt>交易时间</dt><dd>11 月 27 日 10:23:08</dd></div><div><dt>商品说明</dt><dd>燕麦拿铁</dd></div><div><dt>支付方式</dt><dd>钱包余额</dd></div><div><dt>收款方</dt><dd>山野咖啡商店</dd></div></dl>
+      </div>
+      <div class="bill-settings"><strong>账单管理</strong><p><span>账单分类</span>餐饮美食</p><p><span>计入收支</span>已计入</p></div><div class="navpill"></div>
+    </div>
+    <button id="ball" type="button" aria-label="拖动悬浮球调整位置，可用方向键微调"><span class="disc"><svg class="capture-icon" aria-hidden="true" viewBox="0 0 24 24"><path fill-rule="evenodd" d="M8 3 6 6H3C1.9 6 1 6.9 1 8v11c0 1.1.9 2 2 2h18c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-3l-2-3Zm4 5a5 5 0 1 1 0 10 5 5 0 1 1 0-10m0 2a3 3 0 1 0 0 6 3 3 0 1 0 0-6"/></svg><span class="grip"></span></span></button>
+  </div></div></div></div>
+  <p class="caption">小米 17 屏幕比例 · 拖动浮球，松手自动贴边</p>
+  <div class="quick-controls"><label>半径 <output id="quickRadiusOut" for="quickRadius"></output><input id="quickRadius" type="range" min="4" max="24" step=".5" aria-label="放大预览中的浮球半径"></label><label>贴边不透明度 <output id="quickOpacityOut" for="quickOpacity"></output><input id="quickOpacity" type="range" min="0" max="100" step="1" aria-label="放大预览中的贴边不透明度"></label></div>
+</section>
+<section class="panel" aria-labelledby="panel-title">
+  <h2 id="panel-title">外观与位置</h2><p class="intro">拖动或调整滑杆，在模拟账单上试点浮球。</p>
+  <div class="slider"><div class="row"><label for="radius">浮球半径</label><output for="radius" id="radiusOut"></output></div><input id="radius" type="range" min="4" max="24" step=".5" value="12"><div class="ends"><span>4 dp</span><span>24 dp</span></div></div>
+  <div class="slider"><div class="row"><label for="opacity">贴边不透明度</label><output for="opacity" id="opacityOut"></output></div><input id="opacity" type="range" min="0" max="100" step="1" value="30"><div class="ends"><span>完全透明</span><span>完全不透明</span></div></div>
+  <div class="slider"><div class="row"><label for="height">垂直位置</label><output for="height" id="heightOut"></output></div><input id="height" type="range" min="0" max="100" step=".1" value="46.9"><div class="ends"><span>可移动区域顶部</span><span>底部</span></div></div>
+  <div class="row dock"><span class="dock-label">停靠侧</span><div class="sides" role="group" aria-label="停靠侧"><button id="left" type="button" aria-pressed="false">左侧</button><button id="right" type="button" aria-pressed="true">右侧</button></div></div>
+  <label class="row dock"><span class="dock-label">先展开，再点截屏</span><input id="twoTap" type="checkbox" checked></label>
+  <div class="tools"><button id="lighter" type="button">试试更轻</button><button id="reset" type="button">还原默认值</button></div>
+  <button id="copy" type="button">复制参数</button>
+  <details id="details"><summary>查看或手动复制参数</summary><textarea id="json" readonly rows="6" spellcheck="false" aria-label="悬浮球参数 JSON"></textarea></details>
+  <p class="feedback" id="feedback" role="status"></p>
+</section>
+</div>
+</main>
+<script>
+(() => {
+  'use strict';
+  const get = id => document.getElementById(id);
+  const phone = get('phone'), mount = get('mount'), viewport = get('viewport'), ball = get('ball');
+  const disc = ball.querySelector('.disc'), grip = ball.querySelector('.grip'), icon = ball.querySelector('.capture-icon');
+  // Xiaomi 17 measured in portrait at 520 dpi. The app uses the union of bar and cutout insets.
+  const density = 520 / 160, screenW = 1220 / density, screenH = 2656 / density;
+  const safeTop = 150 / density, safeBottom = 65 / density, touch = 48, travel = screenH - safeTop - safeBottom - touch;
+  const defaults = { radius:12, opacity:30, height:46.9, right:true, dark:false, twoTap:true };
+  const state = { ...defaults }, key = 'dawnyew-float-preview-v2';
+  const clamp = (n,min,max) => Math.max(min, Math.min(max,n));
+  const round = (n,places) => Number(n.toFixed(places));
+  let scale = 1, drag = null, open = false, foldTimer = 0, suppressClick = false;
+  function save() { try { localStorage.setItem(key, JSON.stringify(state)); } catch {} }
+  try {
+    const saved = JSON.parse(localStorage.getItem(key) || '{}');
+    for (const field of ['radius','opacity','height']) {
+      const el = get(field);
+      if (Number.isFinite(saved[field])) { el.value = saved[field]; state[field] = Number(el.value); }
+    }
+    for (const field of ['right','dark','twoTap']) if (typeof saved[field] === 'boolean') state[field] = saved[field];
+  } catch {}
+  phone.style.width = screenW + 'px'; phone.style.height = screenH + 'px';
+  const pressed = (id,on) => get(id).setAttribute('aria-pressed',String(on));
+  function render() {
+    const free = drag && drag.moving, right = state.right, r = state.radius;
+    const full = free || open;
+    const x = free ? drag.x : right ? screenW - (full ? touch : touch/2) : 0;
+    const y = free ? drag.y : safeTop + travel * state.height/100;
+    ball.classList.toggle('dragging',Boolean(free));
+    ball.classList.toggle('active-ball',Boolean(full));
+    get('twoTap').checked = state.twoTap;
+    ball.setAttribute('aria-label', state.twoTap && !open ? '展开悬浮球，拖动调整位置' : '模拟截屏，拖动调整位置');
+    Object.assign(ball.style,{ left:x+'px', top:y+'px', width:(full ? touch : touch/2)+'px', height:touch+'px', opacity:full ? '1' : state.opacity/100 });
+    Object.assign(disc.style,{width:2*r+'px',height:2*r+'px',left:(full || right ? touch/2 : 0)+'px'});
+    const offset = right ? -r/2 : r/2;
+    icon.style.width = icon.style.height = Math.min(r,18)+'px';
+    Object.assign(grip.style,{left:(r+offset)+'px',height:Math.min(12,r*2/3)+'px',width:Math.min(2,r/9)+'px'});
+    phone.classList.toggle('dark',state.dark);
+    pressed('right',right); pressed('left',!right); pressed('dark',state.dark); pressed('light',!state.dark);
+    for (const field of ['radius','opacity','height']) get(field).value = state[field];
+    get('radiusOut').innerHTML = r + ' <small>dp</small>';
+    get('opacityOut').innerHTML = state.opacity + ' <small>%</small>';
+    get('heightOut').innerHTML = state.height + ' <small>%</small>';
+    get('quickRadius').value = r; get('quickRadiusOut').textContent = r+' dp';
+    get('quickOpacity').value = state.opacity; get('quickOpacityOut').textContent = state.opacity+'%';
+    get('json').value = JSON.stringify({radiusDp:r, diameterDp:r*2, dockedAlpha:state.opacity/100, dockSide:right?'right':'left', verticalFraction:round(state.height/100,3), exposedFraction:0.5, touchTargetDp:48, expandBeforeCapture:state.twoTap},null,2);
+  }
+  let motion = [];
+  function cancelMotion() {
+    for (const item of motion) item.cancel();
+    motion = []; ball.classList.remove('opening');
+  }
+  function slideOut() {
+    cancelMotion();
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches || !disc.animate) return;
+    const dx = (state.right ? 1 : -1) * touch/2;
+    const options = {duration:160,easing:'cubic-bezier(.2,0,0,1)'};
+    ball.classList.add('opening');
+    const slide = disc.animate([{transform:'translate(-50%,-50%) translateX('+dx+'px)'},{transform:'translate(-50%,-50%) translateX(0)'}], options);
+    motion = [slide, ball.animate([{opacity:state.opacity/100},{opacity:1}],options),
+      grip.animate([{opacity:1},{opacity:0}],options), icon.animate([{opacity:0},{opacity:1}],options)];
+    slide.onfinish = () => { if (motion[0]===slide) { motion=[]; ball.classList.remove('opening'); } };
+  }
+  function fold() {
+    cancelMotion(); clearTimeout(foldTimer); open=false; render();
+  }
+  function armFold() {
+    clearTimeout(foldTimer); foldTimer=setTimeout(fold,4000);
+  }
+  function update(values,message='') {
+    cancelMotion(); clearTimeout(foldTimer); open=false; Object.assign(state,values); render(); save(); get('feedback').textContent = message;
+  }
+  function fit() {
+    scale = Math.min((mount.clientWidth-20)/screenW,(mount.clientHeight-18)/screenH);
+    if (!(scale > 0)) return;
+    viewport.style.width = screenW*scale+'px'; viewport.style.height = screenH*scale+'px';
+    phone.style.transform = 'scale('+scale+')';
+    // Scale the bezel radius with the display to avoid masking a parked ball near the corners.
+    viewport.style.borderRadius = (screenW*scale*.085)+'px';
+    viewport.parentElement.style.borderRadius = (screenW*scale*.085+6)+'px';
+  }
+  for (const field of ['radius','opacity','height']) get(field).addEventListener('input',e => update({[field]:Number(e.target.value)}));
+  get('quickRadius').oninput = e => update({radius:Number(e.target.value)});
+  get('quickOpacity').oninput = e => update({opacity:Number(e.target.value)});
+  get('left').onclick = () => update({right:false});
+  get('right').onclick = () => update({right:true});
+  get('dark').onclick = () => update({dark:true});
+  get('light').onclick = () => update({dark:false});
+  get('lighter').onclick = () => update({radius:9,opacity:22},'正在预览半径 9 dp、不透明度 22%。');
+  get('twoTap').onchange = e => update({twoTap:e.target.checked});
+  get('reset').onclick = () => update({...defaults, dark:state.dark},'浮球参数已还原。');
+  function enlarged(on) {
+    document.body.classList.toggle('enlarged',on); pressed('expand',on);
+    get('expand').textContent = on ? '收起预览' : '放大预览';
+    document.querySelector('.panel').inert = on;
+    fit();
+  }
+  get('expand').onclick = () => enlarged(!document.body.classList.contains('enlarged'));
+  document.addEventListener('keydown',e => { if (e.key==='Escape' && document.body.classList.contains('enlarged')) { enlarged(false); get('expand').focus(); } });
+  ball.addEventListener('pointerdown',e => {
+    if (drag || !e.isPrimary || e.button!==0) return;
+    clearTimeout(foldTimer); suppressClick=false;
+    drag = {id:e.pointerId, startX:e.clientX, startY:e.clientY, originX:state.right?screenW-(open?touch:touch/2):(open?0:-touch/2), originY:safeTop+travel*state.height/100, moving:false};
+    ball.setPointerCapture(e.pointerId);
+  });
+  function move(e) {
+    if (!drag || drag.id!==e.pointerId) return;
+    const dx=(e.clientX-drag.startX)/scale, dy=(e.clientY-drag.startY)/scale;
+    if (!drag.moving && dx*dx+dy*dy<16) return;
+    if (!drag.moving) cancelMotion();
+    drag.moving=true; drag.x=clamp(drag.originX+dx,0,screenW-touch); drag.y=clamp(drag.originY+dy,safeTop,screenH-safeBottom-touch);
+    render();
+  }
+  ball.addEventListener('pointermove',move);
+  ball.addEventListener('pointerup',e => {
+    if (!drag || drag.id!==e.pointerId) return;
+    move(e); const last=drag; drag=null;
+    if (last.moving) { suppressClick=true; update({right:last.x+touch/2>=screenW/2,height:round((last.y-safeTop)/travel*100,1)}); }
+    else render();
+  });
+  function cancel(e) { if (drag && drag.id===e.pointerId) { drag=null; suppressClick=true; fold(); } }
+  ball.addEventListener('pointercancel',cancel); ball.addEventListener('lostpointercapture',cancel);
+  ball.addEventListener('click',e => {
+    if (suppressClick && e.detail !== 0) { suppressClick=false; return; }
+    if (state.twoTap && !open) { open=true; render(); slideOut(); armFold(); return; }
+    fold(); get('feedback').textContent='预览已触发模拟截屏。';
+  });
+  document.addEventListener('pointerdown',e => { if (open && !ball.contains(e.target)) fold(); },true);
+  window.addEventListener('blur',fold);
+  ball.addEventListener('keydown',e => {
+    const step=e.shiftKey?5:1;
+    const moves={ArrowLeft:{right:false},ArrowRight:{right:true},ArrowUp:{height:round(clamp(state.height-step,0,100),1)},ArrowDown:{height:round(clamp(state.height+step,0,100),1)},Home:{height:0},End:{height:100}};
+    if (moves[e.key]) { e.preventDefault(); update(moves[e.key]); }
+  });
+  get('copy').onclick = async () => {
+    const area = get('json'), details = get('details'); let copied = false;
+    try { await navigator.clipboard.writeText(area.value); copied = true; } catch {}
+    if (!copied) {
+      const wasOpen=details.open; details.open=true; area.focus(); area.select();
+      try { copied=document.execCommand('copy'); } catch {}
+      if (copied) { details.open=wasOpen; get('copy').focus(); }
+    }
+    get('feedback').textContent = copied ? '参数已复制，可以发给我了。' : '已选中参数，请使用系统菜单复制。';
+  };
+  render(); fit(); window.addEventListener('resize',fit);
+  if (typeof ResizeObserver!=='undefined') new ResizeObserver(fit).observe(mount);
+})();
+</script>
+</body>
+</html>

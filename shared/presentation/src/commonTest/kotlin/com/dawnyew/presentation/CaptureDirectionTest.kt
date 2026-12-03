@@ -21,25 +21,54 @@ class CaptureDirectionTest {
         ),
     )
 
-    @Test fun incomeCaptureSelectsEnabledIncomeCategoryInItsLedgerWithStableOrdering() {
+    @Test fun incomeCaptureWithoutEvidenceUsesOtherIncomeEvenWhenSalarySortsFirst() {
         for (categories in listOf(data.categories, data.categories.reversed())) {
             val draft = EditorDraft.create(data.copy(categories = categories), "ocr", now, "l",
                 capture = CaptureDraftUi(amount = "12.34", direction = Direction.INCOME))
             assertEquals(EntryKind.INCOME, draft.kind)
-            assertEquals("income-a", draft.categoryId)
+            assertEquals("income-later", draft.categoryId)
             assertEquals("l", draft.ledgerId)
         }
     }
 
-    @Test fun expenseAndMissingDirectionSelectEnabledExpenseCategoryInItsLedger() {
-        for (direction in listOf(Direction.EXPENSE, null)) {
-            for (categories in listOf(data.categories, data.categories.reversed())) {
-                val draft = EditorDraft.create(data.copy(categories = categories), "ocr", now, "l",
-                    capture = CaptureDraftUi(amount = "12.34", direction = direction))
-                assertEquals(EntryKind.EXPENSE, draft.kind)
-                assertEquals("expense-a", draft.categoryId)
-            }
+    @Test fun receiptSelectsMatchingEnabledCategoryInItsLedgerAndHonoursManualOverride() {
+        val categories = data.categories + listOf(
+            Category("other-expense", "l", Direction.EXPENSE, "其他支出", sortOrder = -5),
+            Category("inactive-yield", "l", Direction.INCOME, "理财收益", enabled = false),
+            Category("different-yield", "other", Direction.INCOME, "理财收益"),
+            Category("wrong-direction", "l", Direction.EXPENSE, "理财收益"),
+            Category("yield", "l", Direction.INCOME, "投资收益"),
+        )
+        val incomeHint = CaptureCategoryHint.INVESTMENT_INCOME
+        val unknown = CaptureDraftUi(amount = "1.23", categoryHint = incomeHint)
+        assertNull(EditorDraft.create(data.copy(categories = categories), "ocr", now, "l", capture = unknown).categoryId)
+        val draft = EditorDraft.create(data.copy(categories = categories), "ocr", now, "l",
+            capture = unknown.copy(direction = Direction.INCOME, occurrence = now))
+        assertEquals("yield", draft.categoryId)
+        val manual = draft.copy(categoryId = "income-a", confirmed = true)
+        assertEquals("income-a", assertIs<Command.SaveEntry>(manual.command()).categoryId)
+        assertEquals("income-a", selectCaptureCategory(categories, "l", Direction.INCOME, incomeHint, "income-a")?.id)
+        assertEquals("income-later", selectCaptureCategory(categories.filterNot { it.id == "yield" },
+            "l", Direction.INCOME, incomeHint)?.id)
+        assertEquals("other-expense", selectCaptureCategory(categories, "l", Direction.EXPENSE, incomeHint)?.id)
+        assertEquals("expense-a", selectCaptureCategory(categories, "l", Direction.EXPENSE, CaptureCategoryHint.DINING)?.id)
+        assertNull(selectCaptureCategory(categories, "missing", Direction.EXPENSE, CaptureCategoryHint.DINING))
+    }
+
+    @Test fun expenseCaptureSelectsAnEnabledExpenseCategory() {
+        for (categories in listOf(data.categories, data.categories.reversed())) {
+            val draft = EditorDraft.create(data.copy(categories = categories), "ocr", now, "l",
+                capture = CaptureDraftUi(amount = "12.34", direction = Direction.EXPENSE))
+            assertEquals(EntryKind.EXPENSE, draft.kind)
+            assertEquals("expense-a", draft.categoryId)
         }
+    }
+
+    @Test fun missingDirectionOffersNeitherATypeNorACategoryAndCannotBeConfirmedIntoAnExpense() {
+        val draft = EditorDraft.create(data, "ocr", now, "l", capture = CaptureDraftUi(amount = "12.34"))
+        assertNull(draft.kind)
+        assertNull(draft.categoryId)
+        assertFailsWith<DomainException> { draft.copy(confirmed = true, categoryId = "expense-a").command() }
     }
 
     @Test fun incomeWithoutAnAvailableIncomeCategoryDoesNotFallBackToExpense() {
@@ -54,9 +83,9 @@ class CaptureDirectionTest {
     }
 
     @Test fun captureRequiresConfirmationAndSavesItsDirectionWithPositiveAmount() {
-        for (direction in listOf(Direction.INCOME, Direction.EXPENSE, null)) {
+        for (direction in listOf(Direction.INCOME, Direction.EXPENSE)) {
             val draft = EditorDraft.create(data, "ocr", now, "l", capture = CaptureDraftUi(
-                amount = "35.50", direction = direction, fingerprint = "image-hash", engineVersion = "offline-v1",
+                amount = "35.50", occurrence = now, direction = direction, fingerprint = "image-hash", engineVersion = "offline-v1",
             ))
             assertFalse(draft.confirmed)
             assertFailsWith<DomainException> { draft.command() }
@@ -64,7 +93,7 @@ class CaptureDirectionTest {
             val command = assertIs<Command.SaveEntry>(draft.copy(confirmed = true).command())
             val income = direction == Direction.INCOME
             assertEquals(if (income) EntryKind.INCOME else EntryKind.EXPENSE, command.kind)
-            assertEquals(if (income) "income-a" else "expense-a", command.categoryId)
+            assertEquals(if (income) "income-later" else "expense-a", command.categoryId)
             assertEquals(3550L, command.amountMinor)
             assertEquals(OriginKind.OCR, command.originKind)
             assertEquals("image-hash", command.captureFingerprint)
@@ -90,7 +119,7 @@ class CaptureDirectionTest {
         }
 
         val linkedRefund = EditorDraft.create(withEntries, "new-refund", now, "other", refundParentId = expense.id,
-            capture = CaptureDraftUi(amount = "1.98", direction = Direction.INCOME))
+            capture = CaptureDraftUi(amount = "1.98", occurrence = now, direction = Direction.INCOME))
         assertEquals(EntryKind.REFUND, linkedRefund.kind)
         assertEquals(expense.categoryId, linkedRefund.categoryId)
         assertEquals(expense.ledgerId, linkedRefund.ledgerId)
@@ -98,6 +127,22 @@ class CaptureDirectionTest {
         val command = assertIs<Command.AddRefund>(linkedRefund.copy(confirmed = true).command())
         assertEquals(expense.id, command.expenseId)
         assertEquals(198L, command.amountMinor)
+    }
+
+    @Test fun incompleteCapturePreservesRecognizedPartsAndRequiresEnteringTheRestBeforeSaving() {
+        for (occurrence in listOf("", "2026-10-23", "2026-10-23T19:32")) {
+            val draft = EditorDraft.create(data, "capture", now, "l", capture =
+                CaptureDraftUi(amount = "1.98", occurrence = occurrence, direction = Direction.EXPENSE))
+            assertEquals(occurrence.substringBefore('T'), draft.date)
+            assertEquals(occurrence.substringAfter('T', ""), draft.time)
+            assertFalse(draft.hasValidOccurrence)
+            assertFailsWith<DomainException> { draft.copy(confirmed = true).command() }
+            val completed = draft.copy(date = "2026-10-23", time = "19:32:15", confirmed = true)
+            assertEquals("2026-10-23T19:32:15", assertIs<Command.SaveEntry>(completed.command()).occurrence)
+        }
+        val manual = EditorDraft.create(data, "manual", now, "l").copy(amount = "1.98")
+        assertEquals(now, assertIs<Command.SaveEntry>(manual.command()).occurrence)
+        assertEquals("2026-10-25T18:10:00", assertIs<Command.SaveEntry>(manual.copy(time = "18:10").command()).occurrence)
     }
 
     private fun entry(id: String, kind: EntryKind, categoryId: String) = Entry(

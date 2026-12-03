@@ -6,7 +6,7 @@ import kotlinx.coroutines.flow.StateFlow
 
 @Serializable enum class Direction { EXPENSE, INCOME }
 @Serializable enum class EntryKind { EXPENSE, INCOME, REFUND }
-@Serializable enum class OriginKind { MANUAL, OCR, IMPORT }
+@Serializable enum class OriginKind { MANUAL, OCR, IMPORT, NOTIFICATION }
 @Serializable data class Ledger(val id: String, val name: String, val archived: Boolean = false, val sortOrder: Int = 0, val revision: Long = 1, val currency: String = "CNY")
 @Serializable data class Category(val id: String, val ledgerId: String, val direction: Direction, val name: String, val enabled: Boolean = true, val sortOrder: Int = 0, val revision: Long = 1)
 @Serializable data class Entry(
@@ -36,9 +36,17 @@ import kotlinx.coroutines.flow.StateFlow
     val obligations:List<Obligation> = emptyList(), val recurringPlans:List<RecurringPlan> = emptyList(), val recurringOccurrences:List<RecurringOccurrence> = emptyList(),
     val savingsPlans:List<SavingsPlan> = emptyList(), val savingsMovements:List<SavingsMovement> = emptyList(), val savingsWishes:List<SavingsWish> = emptyList(),
     val budgetAllocations:List<BudgetAllocation> = emptyList(), val budgetReallocations:List<BudgetReallocation> = emptyList(),
+    val notificationCandidates: List<NotificationCandidate> = emptyList(),
+    val deferredOrders: List<DeferredOrder> = emptyList(),
+    val deferredLinks: List<DeferredPaymentLink> = emptyList(),
 )
 
 @Serializable sealed interface Command {
+    @Serializable @SerialName("Deferred") data class Deferred(val datasetId: String, val action: DeferredAction) : Command
+    @Serializable @SerialName("WithDeferredSettlement") data class WithDeferredSettlement(
+        val datasetId: String, val orderId: String, val booking: Command, val finish: Boolean = false,
+    ) : Command
+    @Serializable @SerialName("Notification") data class Notification(val datasetId: String, val action: NotificationAction) : Command
     @Serializable data class Finance(val action:FinanceAction):Command
     @Serializable data class CreateLedger(val name: String) : Command
     @Serializable data class UpdateLedger(val id: String, val name: String, val archived: Boolean, val sortOrder: Int) : Command
@@ -47,12 +55,12 @@ import kotlinx.coroutines.flow.StateFlow
     @Serializable data class DeleteLedger(val id: String) : Command
     @Serializable data class SaveCategory(val ledgerId: String, val direction: Direction, val name: String, val id: String? = null, val enabled: Boolean = true, val sortOrder: Int = 0) : Command
     @Serializable data class DeleteCategory(val id: String) : Command
-    @Serializable data class SaveEntry(val id: String? = null, val ledgerId: String, val kind: EntryKind, val amountMinor: Long, val categoryId: String, val occurrence: String, val note: String, val expectedRevision: Long? = null, val originKind: OriginKind = OriginKind.MANUAL, val captureFingerprint: String? = null, val captureEngineVersion: String? = null, val details:EntryDetails? = null, val tagIds:List<String>? = null) : Command
+    @Serializable data class SaveEntry(val id: String? = null, val ledgerId: String, val kind: EntryKind, val amountMinor: Long, val categoryId: String, val occurrence: String, val note: String, val expectedRevision: Long? = null, val originKind: OriginKind = OriginKind.MANUAL, val captureFingerprint: String? = null, val captureEngineVersion: String? = null, val details:EntryDetails? = null, val tagIds:List<String>? = null, val duplicateReviewVersion: Long? = null, val captureDatasetId: String? = null) : Command
     /** Defaults and same-image deduplication are resolved together inside the writer transaction. */
     @Serializable @SerialName("RecordCapture") data class RecordCapture(
         val datasetId: String, val amountMinor: Long, val direction: Direction, val capturedAt: String,
         val fingerprint: String, val engineVersion: String, val occurrence: String? = null,
-        val note: String = "", val ledgerId: String? = null, val categoryId: String? = null,
+        val note: String = "", val ledgerId: String? = null, val categoryId: String? = null, val duplicateReviewVersion: Long? = null,
     ) : Command
     @Serializable @SerialName("UndoCapture") data class UndoCapture(
         val datasetId: String, val entryId: String, val creationOperationId: String, val expectedRevision: Long,
@@ -97,8 +105,10 @@ interface LedgerRepository {
     suspend fun execute(command: Command, operationId: String, expectedVersion: Long? = null): List<String>
     suspend fun queryEntryPage(scope: QueryScope, cursor: EntryCursor? = null, limit: Int = 50): EntryPage = pageSnapshot(snapshot(),scope,cursor,limit)
     suspend fun findCaptureDuplicates(fingerprint:String?,amountMinor:Long?,localDate:String?):CaptureDuplicateSummary {
-        val matches=snapshot().entries.filter { (fingerprint!=null && it.captureFingerprint==fingerprint) || (amountMinor!=null && localDate!=null && it.kind==EntryKind.EXPENSE && it.amountMinor==amountMinor && it.localDate==localDate) }
-        return CaptureDuplicateSummary(matches.any { fingerprint!=null && it.captureFingerprint==fingerprint },matches.any { amountMinor!=null && localDate!=null && it.kind==EntryKind.EXPENSE && it.amountMinor==amountMinor && it.localDate==localDate },matches.any { !it.active })
+        val data = snapshot()
+        val dayAmount = amountMinor != null && localDate != null && data.hasCaptureAmountMatch(amountMinor, localDate)
+        val matches=data.entries.filter { (fingerprint!=null && it.captureFingerprint==fingerprint) || (amountMinor!=null && localDate!=null && it.amountMinor==amountMinor && it.localDate==localDate) }
+        return CaptureDuplicateSummary(matches.any { fingerprint!=null && it.captureFingerprint==fingerprint },dayAmount,matches.any { !it.active },data.contentVersion)
     }
     suspend fun queryActivityPage(scope:ActivityScope, cursor:ActivityCursor?=null, limit:Int=50):ActivityPage = activityPageSnapshot(snapshot(),scope,cursor,limit)
     suspend fun activitySummary(scope:ActivityScope):ActivitySummary = activitySummarySnapshot(snapshot(),scope)
@@ -113,7 +123,11 @@ interface LedgerRepository {
 
 data class ImageHandle(val token: String)
 data class OcrPoint(val x: Float, val y: Float)
-data class OcrTextBlock(val text: String, val confidence: Float, val polygon: List<OcrPoint>)
+data class OcrTextBlock(
+    val text: String, val confidence: Float, val polygon: List<OcrPoint>,
+    /** Text from a second reading of the same pixels must be confirmed before booking. */
+    val reread: Boolean = false,
+)
 data class OcrResult(val blocks: List<OcrTextBlock>, val engineVersion: String)
 interface OcrEnginePort { suspend fun recognize(image: ImageHandle): OcrResult }
 data class DocumentHandle(val token: String)

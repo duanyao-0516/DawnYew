@@ -147,7 +147,7 @@ class ORTSessionManager(
                     .orElseThrow { Exception("No output tensor found") }
                 val outputTensor = ortValue as? OnnxTensor
                     ?: throw Exception("Output is not an ONNX tensor")
-                Pair(copyFloatBuffer(outputTensor.floatBuffer), outputTensor.info.shape)
+                Pair(ownedValues(outputTensor.floatBuffer), outputTensor.info.shape)
             } catch (t: Throwable) {
                 throw OCRError.InferenceFailed(modelName, t)
             }
@@ -156,11 +156,11 @@ class ORTSessionManager(
         }
     }
 
-    private fun copyFloatBuffer(buffer: FloatBuffer): FloatArray {
-        val duplicate = buffer.duplicate()
-        duplicate.rewind()
-        val output = FloatArray(duplicate.remaining())
-        duplicate.get(output)
-        return output
+    private fun ownedValues(buffer: FloatBuffer): FloatArray {
+        // ORT getFloatBuffer() already copies native outputs into a caller-owned heap buffer.
+        // Large text lines have 18,385 probabilities per timestep.
+        if (buffer.hasArray() && buffer.arrayOffset() == 0 && buffer.position() == 0 &&
+            buffer.array().size == buffer.remaining()) return buffer.array()
+        return FloatArray(buffer.remaining()).also { buffer.get(it) }
     }
 }

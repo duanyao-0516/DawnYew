@@ -96,13 +96,42 @@ class FinanceDeviceTest {
             val legacy=current.copy(formatVersion=1,records=current.records.filterKeys {it in types},counts=current.counts.filterKeys {it in types},sha256="")
             val document=legacy.copy(sha256=BackupProtocol.digest(legacy));val output=ByteArrayOutputStream();JsonStreamCodec.write(document,output)
             val candidate=JsonStreamCodec.prepare(output.toByteArray().inputStream(),File(dir,"legacy")).use {prepared->
-                assertEquals(9,prepared.metadata.counts.size);assertEquals(23,prepared.expectedCandidateCounts.size)
+                assertEquals(9,prepared.metadata.counts.size);assertEquals(BackupProtocol.entityTypes.toSet(),prepared.expectedCandidateCounts.keys)
                 repo.prepareRestore(prepared,repo.versionToken())
             }
             try {repo.replaceCandidate(candidate)} finally {repo.discardCandidate(candidate)}
             assertEquals(base.ledgers,repo.snapshot().ledgers);assertTrue(repo.snapshot().accounts.isEmpty())
         } finally {repo.close();dir.deleteRecursively()}
     }
+    @Test fun v2FinancialBackupAndV3NotificationEvidenceRestoreIntoRoom() = runBlocking {
+        val (isolated, dir) = isolated()
+        val repo = GenerationRepository(isolated, env)
+        try {
+            repo.initialize()
+            val base = sample()
+            val evidence = NotificationEvidence("a".repeat(64), "android:0", "example.bank", NotificationSource.BANK,
+                NotificationMoneyAction.RECEIPT, Direction.INCOME, 125L, 1795219200000L, "2026-10-23T08:15", accountTail = "4321")
+            val withNotice = base.copy(notificationCandidates = listOf(NotificationCandidate(env.id(), listOf(evidence))))
+            val full = BackupProtocol.create(withNotice, env.utcNow())
+            for (version in listOf(3, 2)) {
+                val types = BackupProtocol.entityTypes(version)
+                val unsigned = full.copy(formatVersion = version, records = full.records.filterKeys { it in types },
+                    counts = full.counts.filterKeys { it in types })
+                val doc = unsigned.copy(sha256 = BackupProtocol.digest(unsigned))
+                val bytes = ByteArrayOutputStream().also { JsonStreamCodec.write(doc, it) }
+                val restore = JsonStreamCodec.prepare(bytes.toByteArray().inputStream(), File(dir, "staged")).use { staged ->
+                    repo.prepareRestore(staged, repo.versionToken())
+                }
+                try { repo.replaceCandidate(restore) } finally { repo.discardCandidate(restore) }
+                val actual = repo.snapshot()
+                assertEquals(base.entries.toSet(), actual.entries.toSet())
+                assertEquals(base.accounts.toSet(), actual.accounts.toSet())
+                assertEquals(if (version == 3) withNotice.notificationCandidates else emptyList(), actual.notificationCandidates)
+                verify(repo)
+            }
+        } finally { repo.close(); dir.deleteRecursively() }
+    }
+
     @Test fun financialScreensRenderWithSyntheticOfflineDataAndSecureFlagIntact()=runBlocking {
         // Only run this rendering fixture in the isolated validation package.
         assertTrue(context.packageName.endsWith(".validation"))

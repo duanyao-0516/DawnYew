@@ -1,5 +1,6 @@
 package com.dawnyew.platform.ocr
 
+import android.app.ActivityManager
 import android.content.Context
 import android.graphics.Bitmap
 import android.system.Os
@@ -10,10 +11,16 @@ import com.paddle.ocr.EngineConfig
 import com.paddle.ocr.PaddleOCR
 import com.paddle.ocr.PaddleOCRConfig
 import java.security.MessageDigest
+import kotlin.math.ceil
+import kotlin.math.floor
+import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 enum class OcrFailure { MODEL_INTEGRITY, INITIALIZATION, INVALID_IMAGE, INFERENCE }
@@ -32,7 +39,15 @@ class OfflineOcrException(val failure: OcrFailure) : IllegalStateException(when 
 class AndroidOfflineOcrEngine private constructor(context: Context) {
     private val appContext = context.applicationContext
     private val gate = SingleFlightGate()
+    private val modelLock = Mutex()
     private var engine: PaddleOCR? = null
+
+    /** Prepare model weights without taking the screenshot/inference slot or reading any pixels. */
+    suspend fun prepare() { loadedEngine() }
+
+    private suspend fun loadedEngine(): PaddleOCR = modelLock.withLock {
+        engine ?: withContext(NonCancellable + Dispatchers.IO) { createEngine().also { engine = it } }
+    }
 
     suspend fun recognize(bitmap: Bitmap): OcrResult = gate.recognize {
         if (bitmap.isRecycled) throw OfflineOcrException(OcrFailure.INVALID_IMAGE)
@@ -43,16 +58,30 @@ class AndroidOfflineOcrEngine private constructor(context: Context) {
         }
         // Session initialization cannot be interrupted. Retain the completed sessions even if
         // cancellation arrives during load, then check cancellation before starting inference.
-        val activeEngine = engine ?: withContext(NonCancellable) { createEngine() }.also { engine = it }
+        val activeEngine = loadedEngine()
         currentCoroutineContext().ensureActive()
         try {
-            val result = activeEngine.recognize(bitmap)
-            OcrResult(
-                blocks = result.results.map { block ->
-                    OcrTextBlock(block.text, block.confidence, block.box.points.map { OcrPoint(it.x, it.y) })
-                },
-                engineVersion = ENGINE_VERSION,
-            )
+            CaptureTiming.mark("DY.fullOcrBegin")
+            val blocks = activeEngine.recognize(bitmap).results.map { block ->
+                OcrTextBlock(block.text, block.confidence, block.box.points.map { OcrPoint(it.x, it.y) })
+            }.toMutableList()
+            CaptureTiming.mark("DY.fullOcrEnd")
+            // In a Chinese date, "118日" could be either Jan 18 or Nov 8. Look again at the
+            // source pixels. Never insert a month boundary based on the digits themselves.
+            val index = blocks.indices.singleOrNull { missingMonth.matches(compactDate(blocks[it].text)) }
+            if (index != null) {
+                currentCoroutineContext().ensureActive()
+                CaptureTiming.mark("DY.dateReadBegin")
+                rereadDateLine(activeEngine, bitmap, blocks[index])?.let { blocks[index] = it }
+                CaptureTiming.mark("DY.dateReadEnd")
+            }
+            CaptureTiming.mark("DY.timeReadBegin")
+            TransactionTimeRow.recover(activeEngine, bitmap, blocks)
+            CaptureTiming.mark("DY.timeReadEnd")
+            StoreTitleRow.recover(activeEngine, bitmap, blocks)
+            CaptureTiming.mark("DY.storeReadEnd")
+            PaymentTenderRow.recover(activeEngine, bitmap, blocks)
+            OcrResult(blocks, ENGINE_VERSION)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: IllegalArgumentException) {
@@ -64,11 +93,54 @@ class AndroidOfflineOcrEngine private constructor(context: Context) {
         }
     }
 
+    private suspend fun rereadDateLine(engine: PaddleOCR, bitmap: Bitmap, block: OcrTextBlock): OcrTextBlock? {
+        val points = block.polygon
+        if (points.size != 4 || points.any { !it.x.isFinite() || !it.y.isFinite() }) return null
+        val padding = ((points.maxOf { it.y } - points.minOf { it.y }) * 0.28f).roundToInt()
+        val left = (floor(points.minOf { it.x }).toInt() - padding).coerceAtLeast(0)
+        val top = (floor(points.minOf { it.y }).toInt() - padding).coerceAtLeast(0)
+        val right = (ceil(points.maxOf { it.x }).toInt() + padding).coerceAtMost(bitmap.width)
+        val bottom = (ceil(points.maxOf { it.y }).toInt() + padding).coerceAtMost(bitmap.height)
+        val width = right - left
+        val height = bottom - top
+        if (height !in 1..width || width > 960) return null
+        val crop = Bitmap.createBitmap(bitmap, left, top, width, height)
+        return try {
+            val scale = minOf(2f, 960f / width)
+            val enlarged = Bitmap.createScaledBitmap(crop, (width * scale).roundToInt(), (height * scale).roundToInt(), true)
+            try {
+                val parts = try {
+                    engine.recognize(enlarged).results.sortedBy { part -> part.box.points.minOf { it.x } }
+                } catch (_: IllegalArgumentException) {
+                    // A crop can exceed text-region limits independently of the usable full page.
+                    return null
+                } catch (_: com.paddle.ocr.model.OCRError) {
+                    return null
+                }
+                if (parts.size !in 1..2 || parts.any { it.confidence !in 0.90f..1f }) return null
+                if (parts.size == 2) {
+                    val (date, time) = parts.map { it.box.points }
+                    if (date.maxOf { it.y } <= time.minOf { it.y } || time.maxOf { it.y } <= date.minOf { it.y }) return null
+                }
+                val text = parts.joinToString("") { compactDate(it.text) }
+                val original = compactDate(block.text)
+                if (!explicitMonth.matches(text) || text.filter(Char::isDigit) != original.filter(Char::isDigit)) return null
+                block.copy(text = text, confidence = minOf(block.confidence, parts.minOf { it.confidence }), reread = true)
+            } finally {
+                if (enlarged !== crop) enlarged.recycle()
+            }
+        } finally {
+            if (crop !== bitmap) crop.recycle()
+        }
+    }
+
     /** Waits for any native call before closing; the next explicit recognition can reload. */
     suspend fun release() = gate.release {
-        val previous = engine
-        engine = null
-        previous?.release()
+        modelLock.withLock {
+            val previous = engine
+            engine = null
+            previous?.release()
+        }
     }
 
     private suspend fun createEngine(): PaddleOCR {
@@ -77,6 +149,8 @@ class AndroidOfflineOcrEngine private constructor(context: Context) {
             // Defense in depth; the shipped ORT is also compiled with --no_telemetry.
             Os.setenv("ORT_DISABLE_TELEMETRY", "1", true)
             System.loadLibrary("opencv_java4")
+            val parallelLines = Runtime.getRuntime().availableProcessors() >= 4 &&
+                !appContext.getSystemService(ActivityManager::class.java).isLowRamDevice
             PaddleOCR.create(
                 context = appContext,
                 config = PaddleOCRConfig(
@@ -84,7 +158,7 @@ class AndroidOfflineOcrEngine private constructor(context: Context) {
                     detMaxSideLimit = 1920, detMaxCandidates = OcrResourceLimits.MAX_CONTOURS,
                     recScoreThresh = 0.0f, recBatchSize = 1,
                 ),
-                engineConfig = EngineConfig(numThreads = 2),
+                engineConfig = EngineConfig(numThreads = 2, lineWorkers = if (parallelLines) 4 else 1),
                 detModelAssetPath = "ocr/det/inference.onnx",
                 recModelAssetPath = "ocr/rec/inference.onnx",
                 recConfigAssetPath = "ocr/rec/inference.yml",
@@ -119,7 +193,10 @@ class AndroidOfflineOcrEngine private constructor(context: Context) {
     }
 
     companion object {
-        const val ENGINE_VERSION = "ppocr-v5-mobile/ort-1.31.0-cpu-no-telemetry/bgr-1"
+        const val ENGINE_VERSION = "ppocr-v5-mobile/ort-1.31.0-cpu-no-telemetry/bgr-6"
+        private val missingMonth = Regex("""20\d{2}年\d{2,4}日?\d{2}:\d{2}:\d{2}""")
+        private val explicitMonth = Regex("""20\d{2}年\d{1,2}月\d{1,2}日\d{2}:\d{2}:\d{2}""")
+        private fun compactDate(value: String) = value.filterNot(Char::isWhitespace).replace('：', ':')
         @Volatile private var instance: AndroidOfflineOcrEngine? = null
         fun getInstance(context: Context): AndroidOfflineOcrEngine = instance ?: synchronized(this) {
             instance ?: AndroidOfflineOcrEngine(context).also { instance = it }

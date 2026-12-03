@@ -6,6 +6,8 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import com.dawnyew.core.PanelCatalog
+import com.dawnyew.core.PanelSurface
 
 private val utilityEntries = listOf(
     "调色盘" to "RGB、十六进制色值与点选颜色",
@@ -22,9 +24,20 @@ private val utilityEntries = listOf(
         item { Text("往来管理", style = MaterialTheme.typography.titleMedium) }
         item { FeatureGrid(listOf("借入", "借出", "报销", "往来").map { it to summaries[it] }, onOpen = onOpen) }
         item { Text("计划与工具", Modifier.padding(top = 4.dp), style = MaterialTheme.typography.titleMedium) }
-        item { FeatureGrid(listOf("周期", "预算", "存钱", "工具箱").map { it to (summaries[it] ?: if (it == "工具箱") "日常实用工具" else null) }, onOpen = onOpen) }
-        item { SettingRow("主页面板", "选择与排序首页的 ${com.dawnyew.core.PanelCatalog.definitions(com.dawnyew.core.PanelSurface.HOME).size} 个面板") { onOpen("主页面板") } }
-        item { SettingRow("统计面板", "选择与排序 ${com.dawnyew.core.PanelCatalog.definitions(com.dawnyew.core.PanelSurface.STATISTICS).size} 个统计面板") { onOpen("统计面板") } }
+        item {
+            FeatureGrid(
+                listOf(
+                    "周期" to summaries["周期"],
+                    "待扣款" to "先用后付订单",
+                    "预算" to summaries["预算"],
+                    "存钱" to summaries["存钱"],
+                    "主页面板" to "${PanelCatalog.definitions(PanelSurface.HOME).size} 个可选面板",
+                    "统计面板" to "${PanelCatalog.definitions(PanelSurface.STATISTICS).size} 个可选面板",
+                    "工具箱" to "日常实用工具",
+                ),
+                onOpen = onOpen,
+            )
+        }
     }
 }
 

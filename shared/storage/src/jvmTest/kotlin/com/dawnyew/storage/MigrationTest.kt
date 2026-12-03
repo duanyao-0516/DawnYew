@@ -42,6 +42,8 @@ class MigrationTest {
             }
             schema.getValue("setupQueries").jsonArray.forEach { connection.execSQL(it.jsonPrimitive.content) }
             installConstraints(connection,setOf("metadata","ledgers","categories","entries","deletion_groups","budgets","source_identities","import_batches","import_members","preferences","operation_receipts"))
+            if (version >= 5) installConstraints(connection, setOf("notification_candidates"))
+            if (version >= 4) installConstraints(connection, financialTables.values.toSet())
             insert(connection,"INSERT INTO metadata VALUES (?,?,?)",1,state.datasetId,state.contentVersion)
             state.ledgers.forEachIndexed { i,l -> insert(connection,"INSERT INTO ledgers(id,normalizedName,currency,position,payload) VALUES (?,?,?,?,?)",l.id,l.name,l.currency,i,json.encodeToString(l)) }
             state.categories.forEachIndexed { i,c -> insert(connection,"INSERT INTO categories VALUES (?,?,?,?,?,?)",c.id,c.ledgerId,c.direction.name,c.name,i,json.encodeToString(c)) }
@@ -59,7 +61,7 @@ class MigrationTest {
             val repo=RoomLedgerRepository(createDatabase(path),env)
             try { repo.initialize();assertEquals(expected,repo.snapshot()) } finally { repo.close() }
             BundledSQLiteDriver().open(path).use { connection ->
-                connection.prepare("PRAGMA user_version").use { assertTrue(it.step());assertEquals(4L,it.getLong(0)) }
+                connection.prepare("PRAGMA user_version").use { assertTrue(it.step());assertEquals(CURRENT_DATABASE_VERSION.toLong(),it.getLong(0)) }
                 assertFails { insert(connection,"UPDATE entries SET creationOperationId=? WHERE id=?",expected.entries.first().creationOperationId,expected.entries.last().id) }
                 connection.prepare("PRAGMA foreign_key_check").use { assertFalse(it.step()) }
             }
@@ -119,8 +121,8 @@ class MigrationTest {
     }
 
 
-    @Test fun oldVersionTwoAndThreeCopyMigrationsKeepPayloadBytesAndProtectedSource()=runBlocking {
-        for(version in 2..3) {
+    @Test fun oldVersionTwoThroughFiveCopyMigrationsKeepPayloadBytesAndProtectedSource()=runBlocking {
+        for(version in 2..5) {
             val directory=Files.createTempDirectory("dawnyew-v$version-copy-").toFile()
             val source=directory.resolve("source.db");val candidate=directory.resolve("candidate.db");val expected=state()
             try {
@@ -128,7 +130,7 @@ class MigrationTest {
                 val original=source.readBytes();source.copyTo(candidate)
                 val repo=RoomLedgerRepository(createDatabase(candidate.absolutePath),env,createIfEmpty=false)
                 try { repo.initialize();assertEquals(expected,repo.snapshot()) } finally { repo.close() }
-                assertEquals(4,probeDatabaseVersion(candidate.absolutePath))
+                assertEquals(CURRENT_DATABASE_VERSION,probeDatabaseVersion(candidate.absolutePath))
                 assertContentEquals(original,source.readBytes());assertEquals(version,probeDatabaseVersion(source.absolutePath))
                 BundledSQLiteDriver().open(candidate.absolutePath).use { connection ->
                     connection.prepare("SELECT id,payload FROM entries ORDER BY id").use { rows ->

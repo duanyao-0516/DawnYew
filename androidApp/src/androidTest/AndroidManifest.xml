@@ -1,0 +1,10 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <activity android:name="com.dawnyew.app.benchmark.CaptureLatencyFixture" android:exported="true"
+            android:theme="@android:style/Theme.Material.Light.NoActionBar" />
+        <service android:name="com.dawnyew.app.benchmark.CaptureLatencyNotice" android:exported="true"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter><action android:name="android.service.notification.NotificationListenerService" /></intent-filter>
+        </service>
+    </application>
+</manifest>

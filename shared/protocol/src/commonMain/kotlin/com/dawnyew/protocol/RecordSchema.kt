@@ -35,11 +35,14 @@ object RecordSchema {
         "savingsMovements" to Schema("id planId kind occurrence note",nullable="transferId",booleans="deleted",decimals="amountMinor revision"),
         "savingsWishes" to Schema("id planId name",nullable="fulfilledMovementId",decimals="amountMinor revision"),
         "budgetAllocations" to Schema("id ledgerId yearMonth categoryId",decimals="amountMinor revision"),
+        "deferredOrders" to Schema("id ledgerId orderedOn", nullable="merchant platform orderReference accountScope fingerprint countdown dueDate cancelledOn", booleans="remind", decimals="expectedMinor"),
+        "deferredLinks" to Schema("entryId orderId", booleans="finish"),
+        "notificationCandidates" to Schema("id payload"),
         "budgetReallocations" to Schema("id ledgerId yearMonth fromAllocationId toAllocationId createdAt",nullable="reversalOfId",decimals="amountMinor"),
     )
-    fun fields(type:String,formatVersion:Int=2):Set<String> { requireType(type,formatVersion);return schemas.getValue(type).fields.keys }
+    fun fields(type:String,formatVersion:Int=BackupProtocol.CURRENT_VERSION):Set<String> { requireType(type,formatVersion);return schemas.getValue(type).fields.keys }
     private fun requireType(type:String,formatVersion:Int) { if(type !in BackupProtocol.entityTypes(formatVersion)) invalid("未知备份实体") }
-    fun validate(type:String,record:JsonObject,formatVersion:Int=2) {
+    fun validate(type:String,record:JsonObject,formatVersion:Int=BackupProtocol.CURRENT_VERSION) {
         requireType(type,formatVersion)
         val schema=schemas[type] ?: invalid("未知备份实体")
         if (record.keys != schema.fields.keys) invalid("备份记录缺少字段或含未知字段")

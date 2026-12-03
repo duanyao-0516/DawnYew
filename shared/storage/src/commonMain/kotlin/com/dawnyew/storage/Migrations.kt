@@ -39,3 +39,29 @@ internal val MIGRATION_2_3 = object : Migration(2, 3) {
         }
     }
 }
+
+internal val MIGRATION_4_5 = object : Migration(4, 5) {
+    override fun migrate(connection: SQLiteConnection) {
+        connection.execSQL("CREATE TABLE notification_candidates (id TEXT NOT NULL PRIMARY KEY,status TEXT NOT NULL,amountMinor INTEGER NOT NULL,position INTEGER NOT NULL,payload TEXT NOT NULL)")
+        connection.execSQL("CREATE INDEX index_notification_candidates_status_amountMinor ON notification_candidates(status,amountMinor)")
+        connection.execSQL("CREATE TABLE notification_reference_claims (scopeKey TEXT NOT NULL PRIMARY KEY,candidateId TEXT NOT NULL)")
+        installConstraints(connection, setOf("notification_candidates"))
+    }
+}
+
+internal val MIGRATION_5_6 = object : Migration(5, 6) {
+    override fun migrate(connection: SQLiteConnection) {
+        connection.execSQL("""CREATE TABLE deferred_orders (id TEXT NOT NULL PRIMARY KEY, ledgerId TEXT NOT NULL,
+            fingerprint TEXT, platform TEXT, accountScope TEXT, orderReference TEXT, position INTEGER NOT NULL,
+            payload TEXT NOT NULL, FOREIGN KEY(ledgerId) REFERENCES ledgers(id) DEFERRABLE INITIALLY DEFERRED)""")
+        connection.execSQL("CREATE INDEX index_deferred_orders_ledgerId ON deferred_orders(ledgerId)")
+        connection.execSQL("CREATE UNIQUE INDEX index_deferred_orders_fingerprint ON deferred_orders(fingerprint)")
+        connection.execSQL("CREATE UNIQUE INDEX index_deferred_orders_platform_accountScope_orderReference ON deferred_orders(platform,accountScope,orderReference)")
+        connection.execSQL("""CREATE TABLE deferred_links (entryId TEXT NOT NULL PRIMARY KEY, orderId TEXT NOT NULL,
+            position INTEGER NOT NULL, payload TEXT NOT NULL,
+            FOREIGN KEY(orderId) REFERENCES deferred_orders(id) DEFERRABLE INITIALLY DEFERRED,
+            FOREIGN KEY(entryId) REFERENCES entries(id) DEFERRABLE INITIALLY DEFERRED)""")
+        connection.execSQL("CREATE INDEX index_deferred_links_orderId ON deferred_links(orderId)")
+        installConstraints(connection, setOf("deferred_orders", "deferred_links"))
+    }
+}

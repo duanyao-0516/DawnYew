@@ -15,7 +15,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 
 internal sealed interface CapturePayload {
-    data class Pixels(val bitmap: Bitmap) : CapturePayload
+    data class Pixels(val bitmap: Bitmap, val requestId: String, val capturedAt: String) : CapturePayload
     data class Recognized(val result: CaptureRecognition) : CapturePayload
 }
 
@@ -33,10 +33,11 @@ internal object CaptureRuntime {
 
     private var invalidation = 0L
     private val tokens = linkedSetOf<String>()
+    private val floatingTokens = mutableSetOf<String>()
     @Synchronized fun deliveryEpoch(): Long = invalidation
 
     /** Takes ownership even on rejection. Lock invalidation and publication share this monitor. */
-    @Synchronized fun offer(context: Context, payload: CapturePayload, generation: Long, expectedEpoch: Long): String? {
+    @Synchronized fun offer(context: Context, payload: CapturePayload, generation: Long, expectedEpoch: Long, floating: Boolean = false, cancelWithBall: Boolean = floating): String? {
         if (expectedEpoch != invalidation || !context.getSystemService(PowerManager::class.java).isInteractive ||
             context.getSystemService(KeyguardManager::class.java).isDeviceLocked) {
             if (payload is CapturePayload.Pixels && !payload.bitmap.isRecycled) payload.bitmap.recycle()
@@ -45,19 +46,24 @@ internal object CaptureRuntime {
         while (tokens.size >= 3) discard(context, tokens.first())
         val token = inbox.put(payload, PURPOSE, generation)
         tokens += token
-        try { CaptureNotifications.showResult(context, token) }
-        catch (_: RuntimeException) { discard(context, token); return null }
+        if (cancelWithBall) floatingTokens += token
+        val notified = payload is CapturePayload.Pixels || try {
+            CaptureNotifications.showResult(context, token, (payload as? CapturePayload.Recognized)?.result, floating)
+        } catch (_: RuntimeException) { false }
+        // Raw projection pixels go only to the foreground host. Notify after real recognition.
+        if (!notified) { discard(context, token); return null }
         handler.postDelayed({ discard(context.applicationContext, token) }, 120_000)
         return token
     }
     @Synchronized fun take(context: Context, token: String, generation: Long): CapturePayload? {
-        tokens.remove(token)
+        floatingTokens.remove(token); tokens.remove(token)
         CaptureNotifications.dismissResult(context, token)
         return inbox.take(token, PURPOSE, generation)
     }
     @Synchronized fun discard(context: Context, token: String) {
-        tokens.remove(token); inbox.discard(token); CaptureNotifications.dismissResult(context, token)
+        floatingTokens.remove(token); tokens.remove(token); inbox.discard(token); CaptureNotifications.dismissResult(context, token)
     }
+    @Synchronized fun discardFloating(context: Context) { floatingTokens.toList().forEach { discard(context, it) } }
     @Synchronized fun clear(context: Context) {
         invalidation++
         tokens.toList().forEach { discard(context, it) }

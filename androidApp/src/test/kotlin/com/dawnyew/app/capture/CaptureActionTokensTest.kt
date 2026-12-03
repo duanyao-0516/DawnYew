@@ -33,6 +33,26 @@ class CaptureActionTokensTest {
         assertFalse(tokens.consume(second, CaptureAction.ENABLE_AUTOMATIC))
     }
 
+    @Test fun tileExitAndRecreationCannotAuthorizeAnotherCapture() {
+        var sequence = 0
+        val tokens = CaptureActionTokens({ 0L }, { "ticket-${sequence++}" })
+        for ((stage, purpose) in listOf(TileCaptureStage.COLLAPSING to CaptureAction.SCREEN_TILE,
+                TileCaptureStage.GRANTED to CaptureAction.SCREEN_CONSENT)) {
+            val ticket = tokens.issue(purpose)
+            assertTrue(stage.waitingForTarget)
+            assertTrue(tokens.consume(ticket, purpose)) // Losing the target discards its ticket.
+            assertFalse(tokens.consume(ticket, purpose))
+            assertFalse(stage.canRestore(hasLiveRequest = true))
+        }
+        assertFalse(TileCaptureStage.CONSENT.waitingForTarget) // System-owned consent is a normal pause.
+        assertFalse(TileCaptureStage.CONSENT.canRestore(hasLiveRequest = true))
+        assertFalse(TileCaptureStage.CAPTURING.canRestore(hasLiveRequest = false))
+        assertTrue(TileCaptureStage.CAPTURING.canRestore(hasLiveRequest = true))
+        val grant = tokens.issue(CaptureAction.SCREEN_CONSENT)
+        tokens.clear() // A real screen-off invalidates consent before its result can return.
+        assertFalse(tokens.consume(grant, CaptureAction.SCREEN_CONSENT))
+    }
+
     @Test fun actionPurposeCannotConsumeAnImageReviewToken() {
         val imageInbox = CaptureInbox({ 0L }, { "image-token" }, { _: String -> })
         val image = imageInbox.put("pixels", "offline-screenshot-review", 0)

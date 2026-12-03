@@ -49,7 +49,7 @@ class FinancialStorageTest {
             val summary=writeCandidate(db,state.datasetId) {
                 for(type in BackupProtocol.entityTypes.reversed()) stage(BackupProtocol.decodeRecords(type,backup.records.getValue(type)))
             }
-            assertEquals(23,summary.counts.size)
+            assertEquals(ledgerEntityTypes.toSet(),summary.counts.keys)
             assertEquals(2L,summary.counts.getValue("accounts"))
             assertEquals(summary,db.verifyCandidate(summary))
             BundledSQLiteDriver().open(path).use { it.execSQL("PRAGMA busy_timeout=5000");it.execSQL("UPDATE accounts SET openingBalanceMinor=9") }
@@ -77,8 +77,8 @@ class FinancialStorageTest {
             val summary=writeCandidate(db,state.datasetId) {
                 for(type in BackupProtocol.entityTypes.reversed()) stage(BackupProtocol.decodeRecords(type,backup.records.getValue(type).reversed()))
             }
-            assertEquals(23,summary.counts.size)
-            BackupProtocol.entityTypes.drop(9).forEach {assertTrue(summary.counts.getValue(it)>0,"missing $it")}
+            assertEquals(ledgerEntityTypes.toSet(),summary.counts.keys)
+            financialTables.keys.forEach {assertTrue(summary.counts.getValue(it)>0,"missing $it")}
             val other=createDatabase(directory.resolve("copy.db").absolutePath)
             try {
                 val copy=writeCandidate(other,state.datasetId) {

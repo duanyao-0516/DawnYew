@@ -70,8 +70,24 @@ class ScreenshotAmountRecognitionTest {
                             val candidate = PaymentScreenshotParser.parse(raw)
                             observation.put("businessParser", JSONObject()
                                 .put("disposition", candidate.disposition.name)
+                                .put("settlementState", candidate.settlementState.name)
+                                .put("expectedDebitMinor", candidate.deferred?.expectedMinor ?: JSONObject.NULL)
+                                .put("dueDate", candidate.deferred?.dueDate ?: JSONObject.NULL)
+                                .put("countdown", candidate.deferred?.countdown ?: JSONObject.NULL)
+                                .put("merchant", candidate.merchant ?: JSONObject.NULL)
+                                .put("product", candidate.product ?: JSONObject.NULL)
+                                .put("hasBillEvidence", candidate.hasBillEvidence)
                                 .put("amountMinor", candidate.amountMinor ?: JSONObject.NULL)
                                 .put("direction", candidate.direction?.name ?: JSONObject.NULL)
+                                .put("categoryHint", candidate.categoryHint?.name ?: JSONObject.NULL)
+                                .put("localDate", candidate.localDate ?: JSONObject.NULL)
+                                .put("localTime", candidate.localTime ?: JSONObject.NULL)
+                                .put("timeCandidates", JSONArray().apply {
+                                    candidate.timeCandidates.forEach { choice ->
+                                        put(JSONObject().put("source", choice.source.name).put("value", choice.value))
+                                    }
+                                })
+                                .put("autoBookEligible", candidate.autoBookEligible)
                                 .put("amountCandidates", JSONArray(candidate.amountCandidates))
                                 .put("messages", JSONArray(candidate.messages)))
                         } finally { bitmap.recycle() }
@@ -83,12 +99,40 @@ class ScreenshotAmountRecognitionTest {
             }
         } finally { engine.release() }
 
-        // Ground truth is read only after all inference and candidate extraction has completed.
+        // Read ground truth only after inference. Each sample may request the legacy signed token
+        // check, scalar business-field checks, or both. JSON null requires the field to be empty.
         val expected = JSONObject(File(root, "expected.json").readText())
+        var tokenRuns = 0; var businessRuns = 0; var businessMatches = 0
         var exact = 0; var magnitude = 0; var parserResolved = 0; var directionResolved = 0
         for (index in 0 until results.length()) {
             val observation = results.getJSONObject(index)
             val label = expected.getJSONObject(observation.getString("id"))
+            val evaluation = JSONObject()
+            observation.put("evaluation", evaluation)
+            val parsed = observation.optJSONObject("businessParser")
+            val business = label.optJSONObject("business")
+            if (business != null) {
+                require(business.length() > 0) { "Empty business oracle" }
+                val mismatches = JSONArray()
+                business.keys().forEach { field ->
+                    val expectedValue = business.get(field)
+                    val actual = parsed?.opt(field)
+                    // An explicitly absent value differs from a missing or unsupported report field.
+                    val matches = parsed?.has(field) == true && when (expectedValue) {
+                        is Number -> actual is Number && expectedValue.toLong() == actual.toLong() && expectedValue.toDouble() == actual.toDouble()
+                        else -> expectedValue == actual
+                    }
+                    if (!matches) mismatches.put(field)
+                }
+                businessRuns++
+                if (mismatches.length() == 0) businessMatches++
+                evaluation.put("businessMismatches", mismatches)
+            }
+            if (!label.has("signedMinor")) {
+                require(business != null) { "A sample needs a token or business oracle" }
+                continue
+            }
+            tokenRuns++
             val signed = label.getLong("signedMinor")
             // +12.34 and 12.34 have the same numeric value but different direction labels.
             val direction = label.getString("direction")
@@ -97,41 +141,42 @@ class ScreenshotAmountRecognitionTest {
             val tokens = (0 until candidates.length()).map { candidates.getJSONObject(it).getLong("signedMinor") }
             val exactMatch = signed in tokens
             val magnitudeMatch = tokens.any { abs(it) == abs(signed) }
-            val parsed = observation.optJSONObject("businessParser")
             val parserMatch = parsed != null && !parsed.isNull("amountMinor") && parsed.getLong("amountMinor") == abs(signed)
             val directionMatch = parserMatch && parsed?.optString("direction") == direction
             if (exactMatch) exact++
             if (magnitudeMatch) magnitude++
             if (parserMatch) parserResolved++
             if (directionMatch) directionResolved++
-            observation.put("evaluation", JSONObject().put("expectedSignedMinor", signed).put("expectedDirection", direction)
+            evaluation.put("expectedSignedMinor", signed).put("expectedDirection", direction)
                 .put("exactSignedToken", exactMatch).put("magnitudeToken", magnitudeMatch).put("businessParserResolved", parserMatch)
-                .put("businessDirectionResolved", directionMatch))
+                .put("businessDirectionResolved", directionMatch)
         }
         report.put("summary", JSONObject().put("sampleCount", samples.length()).put("runs", results.length())
+            .put("tokenRuns", tokenRuns).put("businessRuns", businessRuns).put("businessMatches", businessMatches)
             .put("exactSignedTokenMatches", exact).put("magnitudeTokenMatches", magnitude).put("businessParserResolved", parserResolved)
             .put("businessDirectionResolved", directionResolved)
             .put("meaning", "Token recall is not final business amount selection or general accuracy"))
         File(root, "report.json").writeText(report.toString(2))
-        assertEquals(samples.length() * repeats, exact, "Exact signed amount token mismatch; inspect the private report, not application logs")
+        assertEquals(businessRuns, businessMatches, "Business field mismatch; inspect the private report")
+        assertEquals(tokenRuns, exact, "Exact signed amount token mismatch; inspect the private report, not application logs")
     }
 
     private fun blocks(raw: OcrResult) = JSONArray().apply {
         raw.blocks.forEachIndexed { index, block -> put(JSONObject().put("index", index).put("text", block.text)
-            .put("confidence", block.confidence.toDouble()).put("polygon", JSONArray().apply {
+            .put("confidence", block.confidence.toDouble()).put("reread", block.reread).put("polygon", JSONArray().apply {
                 block.polygon.forEach { point -> put(JSONArray().put(point.x.toDouble()).put(point.y.toDouble())) }
             })) }
     }
 
     /** Diagnostic lexical candidates only. Never correct a decimal point, digit, sign or confidence. */
     private fun tokens(raw: OcrResult) = JSONArray().apply {
-        val pattern = Regex("(?<![0-9A-Za-z.,])([+\\-−]?)[￥¥]?\\s*((?:[1-9]\\d{0,2}(?:,\\d{3})+|0|[1-9]\\d*)\\.\\d{2})(?![0-9.,])")
+        val pattern = Regex("(?<![0-9A-Za-z.,])([+\\-−]?)[￥¥]?\\s*((?:[1-9]\\d{0,2}(?:,\\d{3})+|0|[1-9]\\d*)\\.\\d{1,2})(?![0-9.,])")
         raw.blocks.forEachIndexed { index, block ->
             pattern.findAll(block.text).forEach { match ->
                 val parts = match.groupValues[2].replace(",", "").split('.')
                 val whole = parts[0].toLongOrNull() ?: return@forEach
                 if (whole > (Long.MAX_VALUE - 99) / 100) return@forEach
-                val unsigned = whole * 100 + parts[1].toLong()
+                val unsigned = whole * 100 + parts[1].padEnd(2, '0').toLong()
                 val signed = if (match.groupValues[1] in listOf("-", "−")) -unsigned else unsigned
                 put(JSONObject().put("raw", match.value).put("signedMinor", signed).put("blockIndex", index)
                     .put("confidence", block.confidence.toDouble()))

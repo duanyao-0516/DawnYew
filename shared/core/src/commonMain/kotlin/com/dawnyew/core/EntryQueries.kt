@@ -27,4 +27,4 @@ fun pageSnapshot(state:LedgerState,scope:QueryScope,cursor:EntryCursor?,limit:In
     return EntryPage(entries,next,state.datasetId,state.contentVersion)
 }
 
-data class CaptureDuplicateSummary(val hasSameImage:Boolean,val hasSameDayAmount:Boolean,val hasDeletedMatch:Boolean)
+data class CaptureDuplicateSummary(val hasSameImage:Boolean,val hasSameDayAmount:Boolean,val hasDeletedMatch:Boolean,val contentVersion: Long? = null)

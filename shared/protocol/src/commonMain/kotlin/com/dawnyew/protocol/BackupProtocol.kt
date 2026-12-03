@@ -9,19 +9,23 @@ object CanonicalJson {
     fun write(value: JsonElement): String = canonicalJson(value)
 }
 
-data class BackupDocument(val datasetId:String,val createdAt:String,val records:Map<String,List<JsonObject>>,val counts:Map<String,Long>,val sha256:String,val formatVersion:Int=2,val canonicalizationVersion:Int=1)
+data class BackupDocument(val datasetId:String,val createdAt:String,val records:Map<String,List<JsonObject>>,val counts:Map<String,Long>,val sha256:String,val formatVersion:Int=BackupProtocol.CURRENT_VERSION,val canonicalizationVersion:Int=1)
 
 object BackupProtocol {
+    const val CURRENT_VERSION = 4
     const val FORMAT="dawnyew-backup"
     private val legacyEntityTypes=listOf("ledgers","categories","entries","deletionGroups","budgets","sourceIdentities","importBatches","importMembers","preferences")
+    private val versionTwoTypes = legacyEntityTypes + listOf("accounts", "entryDetails", "entryTags", "transfers",
+        "dimensions", "contacts", "obligations", "recurringPlans", "recurringOccurrences", "savingsPlans",
+        "savingsMovements", "savingsWishes", "budgetAllocations", "budgetReallocations")
     val entityTypes:List<String> get()=ledgerEntityTypes
-    fun entityTypes(formatVersion:Int):List<String> = when(formatVersion) { 1->legacyEntityTypes;2->ledgerEntityTypes;else->invalid("不支持的备份版本，请使用兼容版本") }
+    fun entityTypes(formatVersion:Int):List<String> = when(formatVersion) { 1->legacyEntityTypes;2->versionTwoTypes; 3->versionTwoTypes + "notificationCandidates"; CURRENT_VERSION->ledgerEntityTypes;else->invalid("不支持的备份版本，请使用兼容版本") }
     fun expectedCandidateCounts(formatVersion:Int,sourceCounts:Map<String,Long>):Map<String,Long> {
         if(sourceCounts.keys!=entityTypes(formatVersion).toSet() || sourceCounts.values.any { it<0 }) invalid("备份计数集合无效")
         return entityTypes.associateWith { sourceCounts[it] ?: 0L }
     }
     val json=Json { encodeDefaults=true; explicitNulls=true; ignoreUnknownKeys=false; isLenient=false; coerceInputValues=false }
-    private val stringIntegers=setOf("amountMinor","revision","committedRevision","count","openingBalanceMinor","targetMinor")
+    private val stringIntegers=setOf("amountMinor","expectedMinor","revision","committedRevision","count","openingBalanceMinor","targetMinor")
     private fun wire(record:JsonObject)=JsonObject(record.mapValues { (k,v) -> if(k in stringIntegers && v!=JsonNull) JsonPrimitive(v.jsonPrimitive.content) else v })
     private fun internal(record:JsonObject):JsonObject = JsonObject(record.mapValues { (k,v) ->
         if(k in stringIntegers && v!=JsonNull) {
@@ -32,9 +36,9 @@ object BackupProtocol {
     })
     private inline fun <reified T> encode(items:List<T>)=items.map { wire(json.encodeToJsonElement(it).jsonObject) }
     private inline fun <reified T> decode(records:List<JsonObject>)=records.map { json.decodeFromJsonElement<T>(internal(it)) }
-    fun recordFields(type:String,formatVersion:Int=2):Set<String> = RecordSchema.fields(type,formatVersion)
-    fun validateRecord(type:String,record:JsonObject,formatVersion:Int=2) = RecordSchema.validate(type,record,formatVersion)
-    fun decodeRecords(type:String,records:List<JsonObject>,formatVersion:Int=2):LedgerEntityBatch {
+    fun recordFields(type:String,formatVersion:Int=BackupProtocol.CURRENT_VERSION):Set<String> = RecordSchema.fields(type,formatVersion)
+    fun validateRecord(type:String,record:JsonObject,formatVersion:Int=BackupProtocol.CURRENT_VERSION) = RecordSchema.validate(type,record,formatVersion)
+    fun decodeRecords(type:String,records:List<JsonObject>,formatVersion:Int=BackupProtocol.CURRENT_VERSION):LedgerEntityBatch {
         if(type !in entityTypes(formatVersion)) invalid("未知备份实体")
         records.forEach { validateRecord(type,it,formatVersion) }
         val batch=when(type) {
@@ -61,12 +65,15 @@ object BackupProtocol {
             "savingsWishes" -> LedgerEntityBatch(savingsWishes=decode(records))
             "budgetAllocations" -> LedgerEntityBatch(budgetAllocations=decode(records))
             "budgetReallocations" -> LedgerEntityBatch(budgetReallocations=decode(records))
+            "deferredOrders" -> LedgerEntityBatch(deferredOrders=decode(records))
+            "deferredLinks" -> LedgerEntityBatch(deferredLinks=decode(records))
+            "notificationCandidates" -> LedgerEntityBatch(notificationCandidates = records.map { NotificationBackupRecord.decode(it, formatVersion) })
             else -> invalid("未知备份实体")
         }
         validateEntityBatch(batch)
         return batch
     }
-    fun encodeRecords(type:String,batch:LedgerEntityBatch,formatVersion:Int=2):List<JsonObject> {
+    fun encodeRecords(type:String,batch:LedgerEntityBatch,formatVersion:Int=BackupProtocol.CURRENT_VERSION):List<JsonObject> {
         if(type !in entityTypes(formatVersion)) invalid("未知备份实体")
         return when(type) {
         "ledgers" -> encode(batch.ledgers)
@@ -92,13 +99,16 @@ object BackupProtocol {
         "savingsWishes" -> encode(batch.savingsWishes)
         "budgetAllocations" -> encode(batch.budgetAllocations)
         "budgetReallocations" -> encode(batch.budgetReallocations)
+        "deferredOrders" -> encode(batch.deferredOrders)
+        "deferredLinks" -> encode(batch.deferredLinks)
+        "notificationCandidates" -> batch.notificationCandidates.map { NotificationBackupRecord.encode(it, formatVersion) }
         else -> invalid("未知备份实体")
         }
     }
     fun recordKey(type:String,r:JsonObject):String = when(type) {
         "budgets" -> r.getValue("ledgerId").jsonPrimitive.content+"/"+r.getValue("yearMonth").jsonPrimitive.content
         "importMembers" -> r.getValue("batchId").jsonPrimitive.content+"/"+r.getValue("entryId").jsonPrimitive.content
-        "entryDetails" -> r.getValue("entryId").jsonPrimitive.content
+        "deferredLinks", "entryDetails" -> r.getValue("entryId").jsonPrimitive.content
         "entryTags" -> r.getValue("entryId").jsonPrimitive.content+"/"+r.getValue("tagId").jsonPrimitive.content
         "preferences" -> r.getValue("key").jsonPrimitive.content
         else -> r.getValue("id").jsonPrimitive.content
@@ -116,7 +126,9 @@ object BackupProtocol {
     }
     fun create(state:LedgerState,createdAt:String):BackupDocument {
         validateState(state); validateUtc(createdAt)
-        val unsorted=linkedMapOf("ledgers" to encode(state.ledgers),"categories" to encode(state.categories),"entries" to encode(state.entries),"deletionGroups" to encode(state.deletionGroups),"budgets" to encode(state.budgets),"sourceIdentities" to encode(state.sourceIdentities),"importBatches" to encode(state.importBatches),"importMembers" to encode(state.importMembers),"preferences" to encode(state.preferences),"accounts" to encode(state.accounts),"entryDetails" to encode(state.entryDetails),"entryTags" to encode(state.entryTags),"transfers" to encode(state.transfers),"dimensions" to encode(state.dimensions),"contacts" to encode(state.contacts),"obligations" to encode(state.obligations),"recurringPlans" to encode(state.recurringPlans),"recurringOccurrences" to encode(state.recurringOccurrences),"savingsPlans" to encode(state.savingsPlans),"savingsMovements" to encode(state.savingsMovements),"savingsWishes" to encode(state.savingsWishes),"budgetAllocations" to encode(state.budgetAllocations),"budgetReallocations" to encode(state.budgetReallocations))
+        val unsorted=linkedMapOf("ledgers" to encode(state.ledgers),"categories" to encode(state.categories),"entries" to encode(state.entries),"deletionGroups" to encode(state.deletionGroups),"budgets" to encode(state.budgets),"sourceIdentities" to encode(state.sourceIdentities),"importBatches" to encode(state.importBatches),"importMembers" to encode(state.importMembers),"preferences" to encode(state.preferences),"accounts" to encode(state.accounts),"entryDetails" to encode(state.entryDetails),"entryTags" to encode(state.entryTags),"transfers" to encode(state.transfers),"dimensions" to encode(state.dimensions),"contacts" to encode(state.contacts),"obligations" to encode(state.obligations),"recurringPlans" to encode(state.recurringPlans),"recurringOccurrences" to encode(state.recurringOccurrences),"savingsPlans" to encode(state.savingsPlans),"savingsMovements" to encode(state.savingsMovements),"savingsWishes" to encode(state.savingsWishes),"budgetAllocations" to encode(state.budgetAllocations),"budgetReallocations" to encode(state.budgetReallocations),
+            "deferredOrders" to encode(state.deferredOrders), "deferredLinks" to encode(state.deferredLinks),
+            "notificationCandidates" to state.notificationCandidates.map { NotificationBackupRecord.encode(it) })
         val records=unsorted.mapValues { (type,rows) -> rows.sortedBy { recordKey(type,it) } }
         val doc=BackupDocument(state.datasetId,createdAt,records,records.mapValues { it.value.size.toLong() },"")
         return doc.copy(sha256=digest(doc))
@@ -146,7 +158,10 @@ object BackupProtocol {
             savingsMovements=decode<SavingsMovement>(r["savingsMovements"].orEmpty()),
             savingsWishes=decode<SavingsWish>(r["savingsWishes"].orEmpty()),
             budgetAllocations=decode<BudgetAllocation>(r["budgetAllocations"].orEmpty()),
-            budgetReallocations=decode<BudgetReallocation>(r["budgetReallocations"].orEmpty()))
+            budgetReallocations=decode<BudgetReallocation>(r["budgetReallocations"].orEmpty()),
+            deferredOrders=decode<DeferredOrder>(r["deferredOrders"].orEmpty()),
+            deferredLinks=decode<DeferredPaymentLink>(r["deferredLinks"].orEmpty()),
+            notificationCandidates=r["notificationCandidates"].orEmpty().map { NotificationBackupRecord.decode(it, document.formatVersion) })
         validateState(state,normalize)
         return state
     }

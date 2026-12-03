@@ -55,9 +55,27 @@ internal suspend fun inspectCandidate(connection:Transactor):CandidateSummary {
             }
             if(page.isEmpty()) break
             page.forEach { (_,payload)->hash.update(payload.encodeToByteArray());hash.update(byteArrayOf(10)) }
+            if (type == "notificationCandidates") {
+                for ((_, payload) in page) {
+                    val c = streamJson.decodeFromString<NotificationCandidate>(payload)
+                    for (claim in notificationReferenceClaims(listOf(c))) {
+                        connection.usePrepared("SELECT candidateId FROM notification_reference_claims WHERE scopeKey=?") { row ->
+                            row.bindText(1, claim.scopeKey)
+                            if (!row.step() || row.getText(0) > c.id) invalid("通知逐笔参考号缺少唯一归属")
+                        }
+                    }
+                }
+            }
             visited=Money.add(visited,page.size.toLong());cursor=page.last().first
         }
         if(visited!=count) invalid("候选快照计数不一致")
+    }
+    connection.usePrepared("SELECT k.scopeKey,c.payload FROM notification_reference_claims k LEFT JOIN notification_candidates c ON c.id=k.candidateId") { rows ->
+        while (rows.step()) {
+            if (rows.isNull(1)) invalid("通知逐笔参考号缺少来源")
+            val owner = streamJson.decodeFromString<NotificationCandidate>(rows.getText(1))
+            if (notificationReferenceClaims(listOf(owner)).none { it.scopeKey == rows.getText(0) }) invalid("通知逐笔参考号归属无效")
+        }
     }
     validateCandidateRelations(connection)
     val active=connection.usePrepared("SELECT COUNT(*) FROM entries WHERE deletionGroupId IS NULL") { check(it.step());it.getLong(0) }
@@ -103,6 +121,16 @@ private fun recordColumns(type:String,payload:String):Map<String,Any?> = when(ty
     "importBatches"->readRecord<ImportBatch>(payload) { validateEntityBatch(LedgerEntityBatch(importBatches=listOf(it))) }.let { mapOf("id" to it.id,"submissionId" to it.submissionId) }
     "importMembers"->readRecord<ImportMember>(payload) { validateEntityBatch(LedgerEntityBatch(importMembers=listOf(it))) }.let {
         mapOf("batchId" to it.batchId,"entryId" to it.entryId,"liveEntryId" to it.entryId.takeIf { _->it.state=="PRESENT" },"memberState" to it.state)
+    }
+    "deferredOrders"->readRecord<DeferredOrder>(payload, ::validateDeferredOrder).let {
+        mapOf("id" to it.id, "ledgerId" to it.ledgerId, "fingerprint" to it.fingerprint, "platform" to it.platform,
+            "accountScope" to it.accountScope, "orderReference" to it.orderReference)
+    }
+    "deferredLinks"->readRecord<DeferredPaymentLink>(payload, ::validateDeferredLink).let {
+        mapOf("entryId" to it.entryId, "orderId" to it.orderId)
+    }
+    "notificationCandidates"->readRecord<NotificationCandidate>(payload, ::validateNotificationCandidate).let {
+        mapOf("id" to it.id, "status" to it.status.name, "amountMinor" to it.evidence.first().amountMinor)
     }
     "preferences"->readRecord<UserPreference>(payload) { validateEntityBatch(LedgerEntityBatch(preferences=listOf(it))) }.let { mapOf("key" to it.key) }
     else->financialRecordColumns(type,payload)

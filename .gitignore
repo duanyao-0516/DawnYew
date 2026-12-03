@@ -3,6 +3,7 @@
 .kotlin/
 # Local caches and signing material (including release/password.txt)
 .local/
+/.codex-attachments/
 artifacts/device/
 artifacts/releases/
 build/

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Outer contour of the launcher tree. System UI supplies the tile foreground color. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M12,2 L15.7,9.4 14.7,9.2 17.1,12.6 16.2,12.4 18.2,15.4 16.6,15.1 19.4,19.1 13,17.9 13.3,22 10.6,22 11,17.9 4.6,19.1 7.6,15.1 5.9,15.4 8.1,12.4 7,12.6 9.4,9.2 8.3,9.4 Z" />
+</vector>

@@ -59,7 +59,16 @@ class GenerationRepository internal constructor(
     override val pendingOperation: StateFlow<PendingOperationRecovery?> = pending.asStateFlow()
     private val mutex = Mutex()
     private var delegate: LedgerRepository? = null
-    private var activeName: String? = null
+    @Volatile private var activeName: String? = null
+    val activeGenerationId: String? get() = activeName?.removePrefix("gen-")
+    /** The non-financial generation identifier is sufficient to reject a stale reminder while locked. */
+    fun persistedGenerationId(): String? = try {
+        if (pointer.length() in 40L..64L) readPointer(pointer)?.removePrefix("gen-") else null
+    } catch (_: IOException) {
+        null
+    } catch (_: SecurityException) {
+        null
+    }
     private val mutable = MutableStateFlow<LedgerState?>(null)
     override val state: StateFlow<LedgerState?> = mutable.asStateFlow()
     private val failure = MutableStateFlow<String?>(null)
@@ -217,6 +226,20 @@ class GenerationRepository internal constructor(
             catch (error: Throwable) { runCatching { refreshPending() }; throw error }
         }
     } }
+    /** A posted notification only creates evidence. It never owns a user's unacknowledged financial operation. */
+    suspend fun ingestNotification(expectedEpoch: Long, evidence: NotificationEvidence, stillAllowed: () -> Boolean): Boolean =
+        withContext(Dispatchers.IO) { mutex.withLock {
+            checkAuthorized(); checkGeneration(expectedEpoch)
+            if (!stillAllowed()) throw DomainException(ErrorCode.LOCKED, "通知来源权限已变化")
+            if (readPendingId() != null) conflict("请先确认上次操作")
+            val repo = requireReady() as RoomLedgerRepository
+            val data = requireNotNull(mutable.value)
+            val result = repo.ingestNotification(Command.Notification(data.datasetId, NotificationAction.Ingest(evidence)),
+                environment.id(), stillAllowed)
+            mutable.value = requireNotNull(repo.state.value)
+            result.isNotEmpty()
+        } }
+
     override suspend fun execute(command: Command, operationId: String, expectedVersion: Long?): List<String> {
         val requestedEpoch = epoch
         return executeInGeneration(command, operationId, requestedEpoch, expectedVersion)
@@ -406,8 +429,8 @@ class GenerationRepository internal constructor(
         try {
             database = factory(name)
             val summary = writeCandidate(database, prepared.metadata.datasetId) {
-                for (type in BackupProtocol.entityTypes) prepared.visit(type) { records ->
-                    currentCoroutineContext().ensureActive(); ensureSpace(8L * 1024 * 1024); stage(BackupProtocol.decodeRecords(type, records))
+                for (type in BackupProtocol.entityTypes(prepared.metadata.formatVersion)) prepared.visit(type) { records ->
+                    currentCoroutineContext().ensureActive(); ensureSpace(8L * 1024 * 1024); stage(BackupProtocol.decodeRecords(type, records, prepared.metadata.formatVersion))
                 }
             }
             if (summary.counts != prepared.expectedCandidateCounts) throw IOException("候选数据库计数与已验证清单不一致")

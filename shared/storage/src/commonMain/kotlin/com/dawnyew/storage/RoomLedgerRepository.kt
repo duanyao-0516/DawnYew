@@ -48,16 +48,31 @@ class RoomLedgerRepository(
         cachedRows = committed.second
     }
 
-    override suspend fun execute(command: Command, operationId: String, expectedVersion: Long?): List<String> = gate.withLock {
+    override suspend fun execute(command: Command, operationId: String, expectedVersion: Long?): List<String> =
+        executeGuarded(command, operationId, expectedVersion, null)
+
+    suspend fun ingestNotification(command: Command.Notification, operationId: String, stillAllowed: () -> Boolean): List<String> {
+        require(command.action is NotificationAction.Ingest)
+        return executeGuarded(command, operationId, null, stillAllowed)
+    }
+
+    private suspend fun executeGuarded(command: Command, operationId: String, expectedVersion: Long?,
+                                       stillAllowed: (() -> Boolean)?): List<String> = gate.withLock {
+        fun checkAuthorization() {
+            if (stillAllowed?.invoke() == false) throw DomainException(ErrorCode.LOCKED, "通知记账授权状态已变化")
+        }
         requireInitialized()
         val result = database.useWriterConnection { connection ->
             connection.immediateTransaction {
+                checkAuthorization()
                 val metadata = dao.metadata()
                 val previous = cachedRows?.takeIf { it.metadata == metadata } ?: readRows()
                 val previousState = if (previous === cachedRows) requireNotNull(current.value) else decode(previous)
+                checkAuthorization()
                 val mutation = engine.apply(previousState, command, operationId, expectedVersion)
-                val next = Rows.from(mutation.state, environment, previousState, previous)
-                persist(previous, next)
+                val next = if (mutation.state === previousState) previous else Rows.from(mutation.state, environment, previousState, previous)
+                if (next !== previous) persist(previous, next)
+                checkAuthorization()
                 mutation to next
             }
         }
@@ -129,6 +144,9 @@ class RoomLedgerRepository(
                 rows.members.map { json.decodeFromString<ImportMember>(it.payload) },
                 rows.preferences.map { json.decodeFromString<UserPreference>(it.payload) },
                 rows.receipts.map { json.decodeFromString<OperationReceipt>(it.payload) },
+                deferredOrders=rows.orders.map { json.decodeFromString<DeferredOrder>(it.payload) },
+                deferredLinks=rows.links.map { json.decodeFromString<DeferredPaymentLink>(it.payload) },
+                notificationCandidates=rows.notifications.map { json.decodeFromString<NotificationCandidate>(it.payload) },
                 accounts=rows.finance.accounts.map {json.decodeFromString<Account>(it.payload)},
                 entryDetails=rows.finance.entryDetails.map {json.decodeFromString<EntryDetails>(it.payload)},
                 entryTags=rows.finance.entryTags.map {json.decodeFromString<EntryTag>(it.payload)},
@@ -152,9 +170,26 @@ class RoomLedgerRepository(
 
     private suspend fun readRows() = Rows(dao.metadata(), dao.ledgerRows(), dao.categoryRows(),
         dao.entryRows(), dao.deletionGroupRows(), dao.budgetRows(), dao.sourceIdentityRows(),
-        dao.importBatchRows(), dao.importMemberRows(), dao.preferenceRows(), dao.receiptRows(),FinanceStoredRows.read(dao))
+        dao.importBatchRows(), dao.importMemberRows(), dao.preferenceRows(), dao.receiptRows(),FinanceStoredRows.read(dao),dao.notificationRows(),dao.notificationClaims(),dao.deferredOrders(),dao.deferredLinks())
 
     private suspend fun persist(old: Rows, next: Rows) {
+        if (old.notifications !== next.notifications) {
+            deleteBatches(removed(old.claims, next.claims) { it.scopeKey }.map { it.scopeKey }, dao::deleteNotificationClaims)
+            deleteBatches(removed(old.notifications, next.notifications) { it.id }.map { it.id }, dao::deleteNotificationRows)
+            upsertBatches(changed(old.notifications, next.notifications) { it.id }, dao::upsertNotificationRows)
+            upsertBatches(changed(old.claims, next.claims) { it.scopeKey }, dao::upsertNotificationClaims)
+        }
+        deleteBatches(removed(old.links, next.links) { it.entryId }.map { it.entryId }, dao::deleteDeferredLinks)
+        // Release old unique source identities as a group, including swaps during replacement.
+        if (old.orders !== next.orders) {
+            val nextById = next.orders.associateBy { it.id }
+            val previous = old.orders.filter { row ->
+                val new = nextById[row.id]
+                new == null || row.fingerprint != new.fingerprint || row.platform != new.platform ||
+                    row.accountScope != new.accountScope || row.orderReference != new.orderReference
+            }
+            deleteBatches(previous.map { it.id }, dao::deleteDeferredOrders)
+        }
         deleteFinancialRows(old.finance,next.finance,dao)
         // Child rows leave first; declared deferred FKs are checked after every final row is in place.
         for (row in removed(old.members, next.members) { it.batchId to it.entryId }) dao.deleteImportMemberRow(row.batchId, row.entryId)
@@ -206,6 +241,8 @@ class RoomLedgerRepository(
         upsertBatches(changed(old.members, next.members) { it.batchId to it.entryId }, dao::upsertImportMemberRows)
         upsertBatches(changed(old.preferences, next.preferences) { it.key }, dao::upsertPreferenceRows)
         upsertBatches(changed(old.receipts, next.receipts) { it.operationId }, dao::upsertReceiptRows)
+        upsertBatches(changed(old.orders, next.orders) { it.id }, dao::upsertDeferredOrders)
+        upsertBatches(changed(old.links, next.links) { it.entryId }, dao::upsertDeferredLinks)
         upsertFinancialRows(old.finance,next.finance,dao)
         if (old.metadata != next.metadata) dao.upsertMetadata(requireNotNull(next.metadata))
     }
@@ -220,8 +257,10 @@ private data class Rows(
     val batches: List<ImportBatchRow>, val members: List<ImportMemberRow>,
     val preferences: List<PreferenceRow>, val receipts: List<ReceiptRow>,
     val finance:FinanceStoredRows,
+    val notifications: List<NotificationCandidateRow>, val claims: List<NotificationReferenceClaimRow>,
+    val orders: List<DeferredOrderRow>, val links: List<DeferredLinkRow>,
 ) {
-    fun isEmpty() = listOf(ledgers, categories, entries, groups, budgets, sources, batches, members, preferences, receipts).all { it.isEmpty() } && finance.isEmpty()
+    fun isEmpty() = listOf(ledgers, categories, entries, groups, budgets, sources, batches, members, preferences, receipts, notifications, claims, orders, links).all { it.isEmpty() } && finance.isEmpty()
 
     companion object {
         fun from(state: LedgerState, environment: DomainEnvironment, before: LedgerState? = null, rows: Rows? = null) = Rows(
@@ -237,6 +276,10 @@ private data class Rows(
             mapRows(state.preferences,before?.preferences,rows?.preferences,{it.key},{r,i->r.copy(position=i.toLong())}) { value,i -> PreferenceRow(value.key,i.toLong(),json.encodeToString(value)) },
             mapRows(state.receipts,before?.receipts,rows?.receipts,{it.operationId},{r,i->r.copy(position=i.toLong())}) { value,i -> ReceiptRow(value.operationId,i.toLong(),json.encodeToString(value)) },
             FinanceStoredRows.from(state,before,rows?.finance),
+            mapRows(state.notificationCandidates,before?.notificationCandidates,rows?.notifications,{it.id},{r,i->r.copy(position=i.toLong())}) { v,i -> v.toNotificationRow(i.toLong()) },
+            if (rows != null && state.notificationCandidates === before?.notificationCandidates) rows.claims else notificationReferenceClaims(state.notificationCandidates),
+            mapRows(state.deferredOrders, before?.deferredOrders, rows?.orders, { it.id }, { r,i -> r.copy(position=i.toLong()) }) { v,i -> v.toRow(i.toLong()) },
+            mapRows(state.deferredLinks, before?.deferredLinks, rows?.links, { it.entryId }, { r,i -> r.copy(position=i.toLong()) }) { v,i -> v.toRow(i.toLong()) },
         )
     }
 }

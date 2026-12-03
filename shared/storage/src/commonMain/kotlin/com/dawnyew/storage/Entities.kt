@@ -41,6 +41,12 @@ data class ImportBatchRow(@PrimaryKey val id: String, val submissionId: String, 
 ], indices = [Index("liveEntryId")])
 data class ImportMemberRow(val batchId: String, val entryId: String, val liveEntryId: String?, val memberState: String, val position: Long, val payload: String)
 
+@Entity(tableName = "notification_candidates", indices = [Index(value = ["status", "amountMinor"])])
+data class NotificationCandidateRow(@PrimaryKey val id: String, val status: String, val amountMinor: Long, val position: Long, val payload: String)
+
+@Entity(tableName = "notification_reference_claims")
+data class NotificationReferenceClaimRow(@PrimaryKey val scopeKey: String, val candidateId: String)
+
 @Entity(tableName = "preferences")
 data class PreferenceRow(@PrimaryKey val key: String, val position: Long, val payload: String)
 

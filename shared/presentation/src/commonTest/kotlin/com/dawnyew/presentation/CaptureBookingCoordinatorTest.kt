@@ -15,7 +15,7 @@ class CaptureBookingCoordinatorTest {
     }
     private val engine = DomainEngine(env)
     private fun request() = CaptureBookingRequest(env.id(), 1234, Direction.EXPENSE,
-        "2026-10-25T11:30:00", "a".repeat(64), "offline-v1")
+        "2026-10-25T11:30:00", "a".repeat(64), "offline-v1", occurrence = "2026-10-25T10:13:42")
 
     /** Real domain mutations, with faults only at the storage boundary. */
     private inner class Repository : LedgerRepository {
@@ -61,6 +61,65 @@ class CaptureBookingCoordinatorTest {
         }
     }
 
+    @Test fun revokedAutomaticPermissionAtWriteBoundaryCannotCreateAnEntry() = runTest {
+        val repo = Repository()
+        val state = repo.snapshot()
+        val coordinator = CaptureBookingCoordinator(repo)
+        assertFailsWith<DomainException> {
+            coordinator.record(request(), state.datasetId, state.contentVersion,
+                beforeWrite = { invalid("notification no longer permitted") },
+                onWriteReturned = { fail("An uncommitted operation has no result ID") })
+        }
+        assertTrue(repo.state.value!!.entries.isEmpty())
+        assertFalse("execute" in repo.events)
+    }
+
+    @Test fun linkingAReviewedCaptureReturnsTheSameReceiptAndDoesNotBookItTwice() = runTest {
+        val repo = Repository()
+        val initial = repo.snapshot()
+        val order = DeferredOrder(env.id(), initial.ledgers.single().id, 1234, "2026-10-20")
+        repo.execute(Command.Deferred(initial.datasetId, DeferredAction.Track(order)), env.id(), initial.contentVersion)
+        repo.acknowledgeOperation(repo.pendingOperation.value!!.operationId)
+        val actual = request().copy(deferredOrderId = order.id)
+        val version = repo.snapshot().contentVersion
+        val coordinator = CaptureBookingCoordinator(repo)
+        val first = coordinator.record(actual, initial.datasetId, version)
+        val replay = coordinator.record(actual, initial.datasetId, version)
+        assertEquals(first, replay)
+        assertEquals(first.entryId, repo.snapshot().deferredLinks.single().entryId)
+        assertEquals(DeferredStatus.SETTLED, repo.snapshot().deferredBalance(order.id).status)
+    }
+
+    @Test fun aLockAfterCommitRetainsOnlyTheEntryIdNeededToOpenTheResult() = runTest {
+        val repo = Repository()
+        val state = repo.snapshot()
+        var durableId: String? = null
+        val failure = assertFailsWith<DomainException> {
+            CaptureBookingCoordinator(repo).record(request(), state.datasetId, state.contentVersion,
+                onWriteReturned = { id -> durableId = id; repo.authorized = false })
+        }
+        assertEquals(ErrorCode.LOCKED, failure.code)
+        assertEquals(repo.state.value!!.entries.single().id, durableId)
+        assertNotNull(repo.pendingOperation.value)
+    }
+
+    @Test fun automaticSaveRejectsALedgerChangedAfterTheReceiptWasRecognized() = runTest {
+        val repo = Repository()
+        val before = repo.snapshot()
+        val coordinator = CaptureBookingCoordinator(repo)
+        val another = request()
+        coordinator.record(another, before.datasetId)
+        val receipt = request().copy(fingerprint = "b".repeat(64))
+        assertEquals(ErrorCode.CONFLICT, assertFailsWith<DomainException> {
+            coordinator.record(receipt, before.datasetId, expectedVersion = before.contentVersion)
+        }.code)
+        assertEquals(1, repo.snapshot().entries.size)
+        assertNull(repo.lookupOperation(receipt.operationId))
+        assertFailsWith<DomainException> { coordinator.record(receipt, before.datasetId) }
+        val reviewed = receipt.copy(duplicateReviewVersion = repo.snapshot().contentVersion)
+        assertTrue(coordinator.record(reviewed, before.datasetId).created)
+    }
+
     @Test fun recordReturnsVerifiedPersistedDetailsAndAcknowledgesReceipt() = runTest {
         val repository = Repository()
         val request = request()
@@ -76,7 +135,7 @@ class CaptureBookingCoordinatorTest {
         assertEquals(Direction.EXPENSE, result.direction)
         assertEquals("日常", result.ledgerName)
         assertEquals("其他支出", result.categoryName)
-        assertTrue(result.note.contains("截图时间"))
+        assertEquals(request.occurrence, result.occurrence)
         assertTrue(repository.acknowledged)
         assertNull(repository.pendingOperation.value)
         assertTrue(repository.events.indexOf("execute") < repository.events.indexOf("lookup"))

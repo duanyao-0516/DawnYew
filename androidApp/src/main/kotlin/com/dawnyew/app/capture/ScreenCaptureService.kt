@@ -1,7 +1,6 @@
 package com.dawnyew.app.capture
 
 import android.app.Activity
-import android.app.KeyguardManager
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
@@ -19,11 +18,18 @@ import androidx.core.app.ServiceCompat
 import com.dawnyew.app.DawnYewApplication
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
-import kotlin.math.max
+import java.nio.ByteBuffer
 
 internal data class ScreenCaptureProgress(val requestId: String? = null, val complete: Boolean = false, val token: String? = null, val error: String? = null)
 internal object ScreenCaptureSession {
     val state = MutableStateFlow<Map<String, ScreenCaptureProgress>>(emptyMap())
+    val acquiring get() = state.value.values.any { !it.complete }
+    /** Called on the main thread before starting the service, including when accessibility reconnects. */
+    fun reserve(id: String): Boolean {
+        if (acquiring) return false
+        publish(ScreenCaptureProgress(id))
+        return true
+    }
     fun publish(progress: ScreenCaptureProgress) {
         val id = progress.requestId ?: return
         state.update { (it + (id to progress)).entries.toList().takeLast(8).associate { entry -> entry.toPair() } }
@@ -88,22 +94,20 @@ class ScreenCaptureService : Service() {
                 projection!!.registerCallback(object : MediaProjection.Callback() {
                     override fun onStop() { fail(current, "系统已停止截屏") }
                 }, handler)
-                // The consent window and notification shade must leave before creating the surface.
-                handler.postDelayed({ if (!current.gate.isFinished()) createDisplay(current) }, 500)
+                createDisplay(current)
                 handler.postDelayed({ if (!current.gate.isFinished()) fail(current, "截屏超时，请返回目标页面重试") }, 10_000)
             } catch (_: RuntimeException) { fail(current, "截屏授权已失效，请重新授权") }
         }
         return START_NOT_STICKY
     }
 
-    private fun screenAvailable() = getSystemService(PowerManager::class.java).isInteractive && !getSystemService(KeyguardManager::class.java).isDeviceLocked
+    private fun screenAvailable() = FloatingCaptureRuntime.screenAvailable(this)
     private fun createDisplay(current: Request) {
         if (!screenAvailable()) { fail(current, "屏幕已锁定，请解锁后重试"); return }
         try {
             val bounds = getSystemService(WindowManager::class.java).maximumWindowMetrics.bounds
-            val scale = (1920.0 / max(bounds.width(), bounds.height())).coerceAtMost(1.0)
-            val width = (bounds.width() * scale).toInt().coerceAtLeast(1)
-            val height = (bounds.height() * scale).toInt().coerceAtLeast(1)
+            val width = bounds.width()
+            val height = bounds.height()
             val images = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
             reader = images
             images.setOnImageAvailableListener({ source ->
@@ -111,10 +115,10 @@ class ScreenCaptureService : Service() {
                 try {
                     image.use {
                         if (!current.gate.isFinished()) {
-                            val bitmap = copyPixels(image)
+                            val bitmap = CaptureScreenPixels.forRecognition(copyPixels(image))
                             val published = current.gate.finish {
                                 val token = if (screenAvailable() && app.repository.epoch == current.generation)
-                                    CaptureRuntime.offer(this, CapturePayload.Pixels(bitmap), current.generation, current.deliveryEpoch)
+                                    CaptureRuntime.offer(this, CapturePayload.Pixels(bitmap, current.id, app.environment.localNow()), current.generation, current.deliveryEpoch)
                                 else { bitmap.recycle(); null }
                                 ScreenCaptureSession.publish(ScreenCaptureProgress(current.id, complete = true, token = token,
                                     error = if (token == null) "截屏上下文已改变，请重试" else null))
@@ -128,26 +132,30 @@ class ScreenCaptureService : Service() {
                 } catch (_: RuntimeException) { fail(current, "无法读取截屏，请确认目标页面允许截图") }
             }, handler)
             display = requireNotNull(projection).createVirtualDisplay("DawnYew single screenshot", width, height,
-                (resources.displayMetrics.densityDpi * scale).toInt().coerceAtLeast(1), DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, images.surface, null, handler)
+                resources.displayMetrics.densityDpi, DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, images.surface, null, handler)
         } catch (_: RuntimeException) { fail(current, "无法开始截屏，请重新授权") }
     }
 
     private fun copyPixels(image: Image): Bitmap {
         val plane = image.planes.first()
         require(plane.pixelStride == 4)
-        val source = plane.buffer
-        val row = IntArray(image.width)
+        val buffer = plane.buffer
+        val rowBytes = image.width * plane.pixelStride
+        // ImageReader can pad each row. copyPixelsFromBuffer expects tight native RGBA rows.
+        val packed = if (plane.rowStride == rowBytes) buffer else ByteBuffer.allocateDirect(rowBytes * image.height).apply {
+            val source = buffer.duplicate()
+            val origin = source.position()
+            repeat(image.height) { row ->
+                val start = origin + row * plane.rowStride
+                source.limit(start + rowBytes)
+                source.position(start)
+                put(source)
+            }
+            flip()
+        }
         val result = Bitmap.createBitmap(image.width, image.height, Bitmap.Config.ARGB_8888)
         try {
-            repeat(image.height) { y ->
-                source.position(y * plane.rowStride)
-                repeat(image.width) { x ->
-                    val r = source.get().toInt() and 255; val g = source.get().toInt() and 255
-                    val b = source.get().toInt() and 255; val a = source.get().toInt() and 255
-                    row[x] = (a shl 24) or (r shl 16) or (g shl 8) or b
-                }
-                result.setPixels(row, 0, image.width, 0, y, image.width, 1)
-            }
+            result.copyPixelsFromBuffer(packed)
             return result
         } catch (failure: Throwable) { result.recycle(); throw failure }
     }

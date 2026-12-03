@@ -12,8 +12,11 @@ data class LedgerEntityBatch(
     val obligations:List<Obligation> = emptyList(), val recurringPlans:List<RecurringPlan> = emptyList(), val recurringOccurrences:List<RecurringOccurrence> = emptyList(),
     val savingsPlans:List<SavingsPlan> = emptyList(), val savingsMovements:List<SavingsMovement> = emptyList(), val savingsWishes:List<SavingsWish> = emptyList(),
     val budgetAllocations:List<BudgetAllocation> = emptyList(), val budgetReallocations:List<BudgetReallocation> = emptyList(),
+    val notificationCandidates: List<NotificationCandidate> = emptyList(),
+    val deferredOrders: List<DeferredOrder> = emptyList(),
+    val deferredLinks: List<DeferredPaymentLink> = emptyList(),
 )
-val ledgerEntityTypes=listOf("ledgers","categories","entries","deletionGroups","budgets","sourceIdentities","importBatches","importMembers","preferences","accounts","entryDetails","entryTags","transfers","dimensions","contacts","obligations","recurringPlans","recurringOccurrences","savingsPlans","savingsMovements","savingsWishes","budgetAllocations","budgetReallocations")
+val ledgerEntityTypes=listOf("ledgers","categories","entries","deletionGroups","budgets","sourceIdentities","importBatches","importMembers","preferences","accounts","entryDetails","entryTags","transfers","dimensions","contacts","obligations","recurringPlans","recurringOccurrences","savingsPlans","savingsMovements","savingsWishes","budgetAllocations","budgetReallocations","notificationCandidates","deferredOrders","deferredLinks")
 
 /** Local fields only. References and aggregate constraints are checked after the candidate is complete. */
 fun validateEntityBatch(batch:LedgerEntityBatch,normalize:(String)->String=::normalizeTextNfc) {
@@ -36,6 +39,9 @@ fun validateEntityBatch(batch:LedgerEntityBatch,normalize:(String)->String=::nor
         ensure(b.status in setOf("COMMITTED","UNDONE") && b.count>=0 && b.adapterId.isNotBlank() && b.adapterVersion.isNotBlank(),"导入批次状态无效")
     }
     batch.importMembers.forEach { validateId(it.batchId);validateId(it.entryId);validateDigest(it.committedContentDigest);ensure(it.committedRevision>0 && it.state in setOf("PRESENT","REMOVED","UNDONE"),"导入成员字段无效") }
+    batch.notificationCandidates.forEach(::validateNotificationCandidate)
+    batch.deferredOrders.forEach(::validateDeferredOrder)
+    batch.deferredLinks.forEach(::validateDeferredLink)
     batch.preferences.forEach(::validatePreference)
     validateFinanceEntityBatch(batch,normalize)
 }

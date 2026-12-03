@@ -48,6 +48,13 @@ fun validateOccurrence(value: String) {
     catch (_: Exception) { invalid("日期时间无效") }
 }
 
+fun isValidOccurrence(value: String): Boolean = try {
+    validateOccurrence(value)
+    true
+} catch (_: DomainException) {
+    false
+}
+
 class DomainEngine(private val env: DomainEnvironment) {
     private val json = Json { encodeDefaults = true }
     fun previewImport(state: LedgerState, plan: ImportPlan): Mutation = commitImport(state, plan, env)
@@ -77,12 +84,21 @@ class DomainEngine(private val env: DomainEnvironment) {
         validateId(operationId)
         when (command) {
             is Command.RecordCapture -> requireCaptureDataset(original, command.datasetId)
+            is Command.SaveEntry -> command.captureDatasetId?.let { requireCaptureDataset(original, it) } ?: Unit
+            is Command.Deferred -> if (command.datasetId != original.datasetId) conflict("订单所属数据集已切换")
+            is Command.WithDeferredSettlement -> validateDeferredBooking(original, command)
+            is Command.Notification -> if (command.datasetId != original.datasetId) conflict("通知所属数据集已切换")
             is Command.UndoCapture -> requireCaptureDataset(original, command.datasetId)
             else -> Unit
         }
         val encoded=json.encodeToJsonElement(command)
         val legacyEntryCommand=command is Command.SaveEntry && command.details==null && command.tagIds==null || command is Command.AddRefund && command.details==null && command.tagIds==null
-        val payload = Sha256.hex((if(legacyEntryCommand) JsonObject(encoded.jsonObject.filterKeys { it!="details" && it!="tagIds" }) else encoded).toString().encodeToByteArray())
+        val omitReviewVersion = command is Command.SaveEntry && command.duplicateReviewVersion == null ||
+            command is Command.RecordCapture && command.duplicateReviewVersion == null
+        val payloadFields = encoded.jsonObject.filterKeys { name ->
+            !(legacyEntryCommand && name in setOf("details", "tagIds") || omitReviewVersion && name == "duplicateReviewVersion" || command is Command.SaveEntry && command.captureDatasetId == null && name == "captureDatasetId")
+        }
+        val payload = Sha256.hex(JsonObject(payloadFields).toString().encodeToByteArray())
         original.receipts.firstOrNull { it.operationId == operationId }?.let {
             if (it.payloadDigest != payload) conflict("重复操作标识对应了不同内容")
             return Mutation(original, it.resultIds)
@@ -91,6 +107,19 @@ class DomainEngine(private val env: DomainEnvironment) {
         if (command is Command.GenerateDebugEntries && original.importBatches.any { it.submissionId == operationId }) return generateDebugEntries(original, command, operationId, payload, env)
         if (command is Command.UndoImport && original.importBatches.any { it.id == command.batchId && it.status == "UNDONE" }) return undoImport(original, command.batchId)
         if (expectedVersion != null && expectedVersion != original.contentVersion) conflict("数据已变化，请刷新后重试")
+        if (command is Command.Notification && command.action !is NotificationAction.Ingest && expectedVersion == null)
+            conflict("请从当前账本版本重新核对通知")
+        if ((command is Command.WithDeferredSettlement || command is Command.Deferred) && expectedVersion == null)
+            conflict("请核对当前版本的待扣订单")
+        val mutation = mutate(original, command, operationId, payload)
+        if (command is Command.Notification && command.action is NotificationAction.Ingest && mutation.state === original) return mutation
+        val receipt = OperationReceipt(operationId, stableCommandType(command), payload, mutation.resultIds, env.utcNow())
+        val committed = mutation.state.copy(contentVersion = Money.add(original.contentVersion, 1), receipts = mutation.state.receipts + receipt)
+        validateState(committed, env::normalize)
+        return Mutation(committed, mutation.resultIds)
+    }
+
+    private fun mutate(original: LedgerState, command: Command, operationId: String, payload: String): Mutation {
         var state = original
         var resultIds = emptyList<String>()
         val now = env.utcNow()
@@ -108,6 +137,13 @@ class DomainEngine(private val env: DomainEnvironment) {
         fun updateEntries(changes: List<Entry>) { val map = changes.associateBy { it.id }; state = state.copy(entries = state.entries.map { map[it.id] ?: it } + changes.filter { c -> state.entries.none { it.id == c.id } }) }
         fun refundSum(parent: String, excluding: String? = null): Long = state.entries.filter { it.active && it.parentExpenseId == parent && it.id != excluding }.fold(0L) { sum, e -> Money.add(sum, e.amountMinor) }
         when (command) {
+            is Command.Deferred -> return mutateDeferred(state, command.action, env.localNow())
+            is Command.WithDeferredSettlement -> return settleDeferred(state, command, env.localNow()) { booking ->
+                mutate(state, booking, operationId, payload)
+            }
+            is Command.Notification -> return handleNotification(state, command.action, env) { nested ->
+                mutate(state, nested, operationId, payload)
+            }
             is Command.RecordCapture -> { val mutation=recordCapture(state,command,operationId,env);state=mutation.state;resultIds=mutation.resultIds }
             is Command.UndoCapture -> { val mutation=undoCapture(state,command,env);state=mutation.state;resultIds=mutation.resultIds }
             is Command.Finance -> { val mutation=mutateFinance(state,command.action,env);state=mutation.state;resultIds=mutation.resultIds }
@@ -135,7 +171,7 @@ class DomainEngine(private val env: DomainEnvironment) {
             }
             is Command.DeleteLedger -> {
                 val l = ledger(command.id)
-                if(state.accounts.any { it.ledgerId==l.id } || state.dimensions.any { it.ledgerId==l.id } || state.contacts.any { it.ledgerId==l.id } || state.obligations.any { it.ledgerId==l.id } || state.recurringPlans.any { it.ledgerId==l.id } || state.savingsPlans.any { it.ledgerId==l.id } || state.transfers.any { it.ledgerId==l.id }) invalid("账本含财务资料，请使用归档")
+                if(state.deferredOrders.any { it.ledgerId==l.id } || state.accounts.any { it.ledgerId==l.id } || state.dimensions.any { it.ledgerId==l.id } || state.contacts.any { it.ledgerId==l.id } || state.obligations.any { it.ledgerId==l.id } || state.recurringPlans.any { it.ledgerId==l.id } || state.savingsPlans.any { it.ledgerId==l.id } || state.transfers.any { it.ledgerId==l.id }) invalid("账本含财务资料，请使用归档")
                 if (state.entries.any { it.ledgerId == l.id }) invalid("账本含有账单或回收站记录，请使用归档")
                 if (!l.archived && state.ledgers.count { !it.archived } == 1) invalid("不能删除最后一个可用账本")
                 state=state.copy(ledgers=state.ledgers.filterNot { it.id==l.id }, categories=state.categories.filterNot { it.ledgerId==l.id }, budgets=state.budgets.filterNot { it.ledgerId==l.id },budgetAllocations=state.budgetAllocations.filterNot { it.ledgerId==l.id },budgetReallocations=state.budgetReallocations.filterNot { it.ledgerId==l.id })
@@ -157,6 +193,13 @@ class DomainEngine(private val env: DomainEnvironment) {
             is Command.SaveEntry -> {
                 writable(command.ledgerId); Money.requireValid(command.amountMinor); note(command.note)
                 val old=command.id?.let { activeEntry(it) }
+                if (old == null && command.originKind == OriginKind.OCR) {
+                    command.captureFingerprint?.let { digest ->
+                        validateDigest(digest)
+                        state.entries.firstOrNull { it.captureFingerprint == digest }?.let { return Mutation(state, listOf(it.id)) }
+                    }
+                    requireCaptureDuplicateReview(state, command.amountMinor, command.occurrence, command.duplicateReviewVersion)
+                }
                 if (old?.occurrence == command.occurrence) validateOccurrence(command.occurrence) else occurrence(command.occurrence)
                 if (old != null && old.revision!=command.expectedRevision) conflict("账单已更新，请重新打开")
                 if (old?.kind==EntryKind.REFUND) {
@@ -208,7 +251,7 @@ class DomainEngine(private val env: DomainEnvironment) {
                 val e=entry(command.id);if(e.active) invalid("请先将账单移入回收站")
                 val ids=state.entries.filter { it.id==e.id || it.parentExpenseId==e.id }.map { it.id }.toSet()
                 if(state.entries.any { it.id in ids && it.active }) invalid("仍有关联的有效退款")
-                state=state.copy(entryDetails=state.entryDetails.filterNot { it.entryId in ids },entryTags=state.entryTags.filterNot { it.entryId in ids },recurringOccurrences=state.recurringOccurrences.map { if(it.entryId in ids) it.copy(entryId=null) else it },entries=state.entries.filterNot { it.id in ids },sourceIdentities=state.sourceIdentities.filterNot { it.entryId in ids },importMembers=state.importMembers.map { if(it.entryId in ids) it.copy(state="REMOVED") else it });resultIds=ids.toList()
+                state=state.copy(deferredLinks=state.deferredLinks.filterNot { it.entryId in ids },entryDetails=state.entryDetails.filterNot { it.entryId in ids },entryTags=state.entryTags.filterNot { it.entryId in ids },recurringOccurrences=state.recurringOccurrences.map { if(it.entryId in ids) it.copy(entryId=null) else it },entries=state.entries.filterNot { it.id in ids },sourceIdentities=state.sourceIdentities.filterNot { it.entryId in ids },importMembers=state.importMembers.map { if(it.entryId in ids) it.copy(state="REMOVED") else it });resultIds=ids.toList()
             }
             is Command.SetBudget -> {
                 writable(command.ledgerId)
@@ -228,15 +271,15 @@ class DomainEngine(private val env: DomainEnvironment) {
             is Command.UndoImport -> { val mutation = undoImport(state, command.batchId); state = mutation.state; resultIds = mutation.resultIds }
             Command.ClearAll -> state=initialState().copy(contentVersion=original.contentVersion)
         }
-        val receipt=OperationReceipt(operationId,stableCommandType(command),payload,resultIds,now)
-        state=state.copy(contentVersion=Money.add(original.contentVersion,1),receipts=state.receipts+receipt)
-        validateState(state, env::normalize)
         return Mutation(state,resultIds)
     }
 }
 
 /** These receipt names cross a platform recovery boundary and must survive R8 class renaming. */
-private fun stableCommandType(command: Command): String = when (command) {
+fun stableCommandType(command: Command): String = when (command) {
+    is Command.Deferred -> "Deferred"
+    is Command.WithDeferredSettlement -> stableCommandType(command.booking)
+    is Command.Notification -> "Notification"
     is Command.RecordCapture -> "RecordCapture"
     is Command.UndoCapture -> "UndoCapture"
     else -> command::class.simpleName ?: "Command"

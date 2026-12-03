@@ -225,7 +225,7 @@ class FinanceTest {
         val save:Command=Command.SaveEntry(ledgerId=ledger,kind=EntryKind.EXPENSE,amountMinor=100,categoryId=expense,occurrence=time,note="")
         val refund:Command=Command.AddRefund(env.id(),100,time,"")
         listOf(save,refund).forEach { command ->
-            val oldPayload=Json { encodeDefaults=true }.encodeToString(command).replace(",\"details\":null", "").replace(",\"tagIds\":null", "")
+            val oldPayload=Json { encodeDefaults=true }.encodeToString(command).replace(",\"captureDatasetId\":null", "").replace(",\"duplicateReviewVersion\":null", "").replace(",\"details\":null", "").replace(",\"tagIds\":null", "")
             val op=env.id();val original=s.copy(receipts=listOf(OperationReceipt(op,command::class.simpleName!!,Sha256.hex(oldPayload.encodeToByteArray()),listOf(env.id()),env.utcNow())))
             assertEquals(original,engine.apply(original,command,op).state)
         }

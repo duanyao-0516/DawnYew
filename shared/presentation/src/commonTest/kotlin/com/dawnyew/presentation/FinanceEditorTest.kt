@@ -39,7 +39,7 @@ class FinanceEditorTest {
     }
 
     @Test fun addingDetailsDoesNotBypassOcrConfirmation() {
-        val draft = EditorDraft.create(data, "ocr", "2026-10-24T12:00:00", "l", capture = CaptureDraftUi(amount = "12.34"))
+        val draft = EditorDraft.create(data, "ocr", "2026-10-24T12:00:00", "l", capture = CaptureDraftUi(amount = "12.34", occurrence = "2026-10-22T10:42:27", direction = Direction.EXPENSE))
         assertFailsWith<DomainException> { draft.copy(accountId = "a", recorded = false).command() }
         val saved = draft.copy(accountId = "a", confirmed = true).command() as Command.SaveEntry
         assertEquals(OriginKind.OCR, saved.originKind)

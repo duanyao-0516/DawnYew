@@ -16,7 +16,7 @@ import kotlinx.coroutines.IO
 
 @Database(entities = [MetadataRow::class, LedgerRow::class, CategoryRow::class,
     DeletionGroupRow::class, EntryRow::class, BudgetRow::class, SourceIdentityRow::class,
-    ImportBatchRow::class, ImportMemberRow::class, PreferenceRow::class, ReceiptRow::class, AccountRow::class, EntryDetailsRow::class, EntryTagRow::class, TransferRow::class, DimensionRow::class, ContactRow::class, ObligationRow::class, RecurringPlanRow::class, RecurringOccurrenceRow::class, SavingsPlanRow::class, SavingsMovementRow::class, SavingsWishRow::class, BudgetAllocationRow::class, BudgetReallocationRow::class], version = CURRENT_DATABASE_VERSION, exportSchema = true)
+    ImportBatchRow::class, ImportMemberRow::class, PreferenceRow::class, ReceiptRow::class, AccountRow::class, EntryDetailsRow::class, EntryTagRow::class, TransferRow::class, DimensionRow::class, ContactRow::class, ObligationRow::class, RecurringPlanRow::class, RecurringOccurrenceRow::class, SavingsPlanRow::class, SavingsMovementRow::class, SavingsWishRow::class, BudgetAllocationRow::class, BudgetReallocationRow::class, NotificationCandidateRow::class, NotificationReferenceClaimRow::class, DeferredOrderRow::class, DeferredLinkRow::class], version = CURRENT_DATABASE_VERSION, exportSchema = true)
 @ConstructedBy(DawnYewDatabaseConstructor::class)
 abstract class DawnYewDatabase : RoomDatabase() {
     abstract fun ledgerDao(): LedgerDao
@@ -53,7 +53,7 @@ private class DurableConnection(private val delegate: SQLiteConnection) : SQLite
 
 internal fun database(builder: RoomDatabase.Builder<DawnYewDatabase>): DawnYewDatabase = builder
     .setDriver(DurableSQLiteDriver())
-    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
     .setQueryCoroutineContext(Dispatchers.IO)
     .setJournalMode(RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
     .addCallback(object : RoomDatabase.Callback() {
@@ -78,6 +78,9 @@ private val assertions = mapOf(
     "import_members" to "NEW.memberState NOT IN ('PRESENT','REMOVED','UNDONE') " +
         "OR (NEW.memberState = 'PRESENT' AND NEW.liveEntryId IS NOT NEW.entryId) " +
         "OR (NEW.memberState != 'PRESENT' AND NEW.liveEntryId IS NOT NULL)",
+    "deferred_orders" to "length(NEW.id) = 0",
+    "deferred_links" to "length(NEW.entryId) = 0",
+    "notification_candidates" to "length(NEW.id) = 0 OR NEW.status NOT IN ('PENDING','BOOKED','IGNORED') OR NEW.amountMinor NOT BETWEEN 1 AND 99999999999",
     "preferences" to "length(NEW.key) = 0",
     "operation_receipts" to "length(NEW.operationId) = 0",
 )

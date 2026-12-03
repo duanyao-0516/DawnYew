@@ -146,7 +146,7 @@ internal fun undoImport(original: LedgerState, batchId: String): Mutation {
         }) conflict("批次成员已修改或移除，无法整批撤销")
     if (original.entries.any { it.id !in ids && it.parentExpenseId in ids } ||
         original.importMembers.any { it.batchId != batch.id && it.state == "PRESENT" && it.entryId in ids }) conflict("批次已被其他记录引用，无法撤销")
-    return Mutation(original.copy(entryDetails=original.entryDetails.filterNot { it.entryId in ids },entryTags=original.entryTags.filterNot { it.entryId in ids },recurringOccurrences=original.recurringOccurrences.map { if(it.entryId in ids) it.copy(entryId=null) else it },entries = original.entries.filterNot { it.id in ids }, sourceIdentities = original.sourceIdentities.filterNot { it.entryId in ids },
+    return Mutation(original.copy(deferredLinks=original.deferredLinks.filterNot { it.entryId in ids },entryDetails=original.entryDetails.filterNot { it.entryId in ids },entryTags=original.entryTags.filterNot { it.entryId in ids },recurringOccurrences=original.recurringOccurrences.map { if(it.entryId in ids) it.copy(entryId=null) else it },entries = original.entries.filterNot { it.id in ids }, sourceIdentities = original.sourceIdentities.filterNot { it.entryId in ids },
         importBatches = original.importBatches.map { if (it.id == batch.id) it.copy(status = "UNDONE") else it },
         importMembers = original.importMembers.map { if (it.batchId == batch.id) it.copy(state = "UNDONE") else it }), listOf(batch.id))
 }

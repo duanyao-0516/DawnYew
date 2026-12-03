@@ -42,15 +42,30 @@ internal object CaptureNotifications {
         return base(context, SERVICE_CHANNEL).setContentTitle("正在截屏记账")
             .setContentText("仅截取一次，完成后立即停止").setOngoing(true).addAction(0, "取消", stop).build()
     }
-    fun showResult(context: Context, token: String) {
+    fun showResult(context: Context, token: String, result: CaptureRecognition? = null, floating: Boolean = false): Boolean {
         val notifications = manager(context)
-        if (!CapturePermissions.hasNotifications(context)) return
+        if (!(if (floating) FloatingCaptureNotifications.canNotify(context) else CapturePermissions.hasNotifications(context))) return false
         val intent = CaptureRuntime.reviewIntent(context, token).setData(android.net.Uri.parse("dawnyew-capture://review/$token"))
         val open = PendingIntent.getActivity(context, 0, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        notifications.notify(token, RESULT_ID, base(context, RESULT_CHANNEL)
-            .setContentTitle("截图已准备好")
-            .setContentText("点击在本机识别、核对账单，确认后保存")
-            .setContentIntent(open).setAutoCancel(true).setCategory(NotificationCompat.CATEGORY_RECOMMENDATION).build())
+        val deferred = result?.deferred
+        val matching = result?.reviewLedgerId != null
+        val title = when {
+            deferred != null -> "订单尚未扣款"
+            matching -> "实际扣款待核对"
+            else -> "截图已准备好"
+        }
+        val body = when {
+            deferred != null -> deferred.expectedMinor?.takeIf { (context.applicationContext as? com.dawnyew.app.DawnYewApplication)?.session?.lockEnabled == false }?.let { "预计 ¥${com.dawnyew.core.Money.format(it)}，可跟踪订单并设置到期提醒" }
+                ?: "请核对预计扣款金额，选择是否跟踪订单"
+            matching -> "请选择对应的待扣订单，或确认为另一笔消费"
+            else -> "点击在本机识别、核对账单，确认后保存"
+        }
+        val card = base(context, if (floating) FloatingCaptureNotifications.CHANNEL else RESULT_CHANNEL)
+            .setContentTitle(title).setContentText(body).setContentIntent(open).setAutoCancel(true)
+            .setTimeoutAfter(120_000).setCategory(NotificationCompat.CATEGORY_RECOMMENDATION)
+        if (deferred != null || matching) card.addAction(0, if (matching) "核对扣款" else "跟踪这笔订单", open)
+        notifications.notify(token, RESULT_ID, card.build())
+        return true
     }
     fun dismissResult(context: Context, token: String) { context.getSystemService(NotificationManager::class.java).cancel(token, RESULT_ID) }
 }

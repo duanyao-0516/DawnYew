@@ -42,7 +42,7 @@ class FinancialBackupCodecTest {
         val document=BackupProtocol.create(initial.copy(accounts=listOf(account)),env.utcNow())
         val root=Files.createTempDirectory("current-finance-").toFile()
         try {JsonStreamCodec.prepare(bytes(document).inputStream(),root).use {prepared->
-            assertEquals(2,prepared.metadata.formatVersion)
+            assertEquals(4,prepared.metadata.formatVersion)
             var rows=emptyList<Account>()
             prepared.visit("accounts") {rows=rows+BackupProtocol.decodeRecords("accounts",it).accounts}
             assertEquals(listOf(account),rows)
@@ -50,7 +50,7 @@ class FinancialBackupCodecTest {
     }
     @Test fun legacyVersionCannotSmuggleNewEntityArrays() {
         val document=doc()
-        val bytes=bytes(document).toString(Charsets.UTF_8).replace("\"formatVersion\":2","\"formatVersion\":1")
+        val bytes=bytes(document).toString(Charsets.UTF_8).replace("\"formatVersion\":4","\"formatVersion\":1")
         assertFails {JsonStreamCodec.read(bytes.byteInputStream())}
     }
 }

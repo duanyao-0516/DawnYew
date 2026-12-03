@@ -33,7 +33,7 @@ internal fun currentPanel(state: LedgerState, page: PanelUiState?, request: Pane
     onMonth: (DateRange) -> Unit, onYear: (String) -> Unit, onRetryMonth: () -> Unit, onRetryYear: () -> Unit,
     onDrill: (QueryScope) -> Unit, onOpenPanel: (String) -> Unit,
     panels: Map<String, PanelUiState> = emptyMap(), onLoadPanel: (PanelRequest) -> Unit = {},
-    onActivities: (ActivityScope) -> Unit = {}, onEntry: (String) -> Unit = {}, onChooseLedger: () -> Unit = {},
+    onActivities: (ActivityScope) -> Unit = {}, onEntry: (String) -> Unit = {}, onChooseLedger: () -> Unit = {}, onDeferred: (String) -> Unit = {},
 ) {
     val definitions = remember { PanelCatalog.definitions(PanelSurface.STATISTICS) }
     val layout = remember(s.preferences) { PanelCatalog.resolve(s.preferences, PanelSurface.STATISTICS) }
@@ -67,6 +67,9 @@ internal fun currentPanel(state: LedgerState, page: PanelUiState?, request: Pane
                 if (detail.id == "category_monthly") TextButton(onClick = { chooseCategory = true }) { Text(s.categories.find { it.id == categoryId }?.name ?: "选择要统计的分类") }
                 Text(detail.description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
+        }
+        if (detail == null && s.deferredOrders.isNotEmpty()) item("deferred") {
+            DeferredPeriodCard(s, requestedRange, today, onMonth, onDeferred)
         }
         items(visible, key = { it }) { id ->
             val definition = definitions.first { it.id == id }

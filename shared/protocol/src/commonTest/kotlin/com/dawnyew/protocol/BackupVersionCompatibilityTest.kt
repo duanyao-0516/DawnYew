@@ -22,11 +22,11 @@ class BackupVersionCompatibilityTest {
         assertEquals("旧数据🧾",restored.entries.single().note)
         assertTrue(restored.receipts.isEmpty())
     }
-    @Test fun newWriterUsesVersionTwoAndIncludesAllFinancialEntityCollections() {
+    @Test fun newWriterIncludesNotificationCandidatesAndAllFinancialCollections() {
         val upgraded=BackupProtocol.create(BackupProtocol.restore(oldDocument()),"2026-10-24T04:00:00Z")
-        assertEquals(2,upgraded.formatVersion)
-        assertEquals(23,upgraded.records.size)
-        assertEquals(23,upgraded.counts.size)
+        assertEquals(4,upgraded.formatVersion)
+        assertEquals(26,upgraded.records.size)
+        assertEquals(26,upgraded.counts.size)
         assertEquals(1,upgraded.canonicalizationVersion)
     }
     @Test fun oldVersionCannotClaimNewEntityEvenWithARecomputedHash() {

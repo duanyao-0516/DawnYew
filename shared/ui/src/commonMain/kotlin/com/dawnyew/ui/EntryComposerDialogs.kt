@@ -48,15 +48,16 @@ import com.dawnyew.presentation.EditorDraft
         }
         EntryComposerDialog.Date, EntryComposerDialog.Time -> {
             val date = target == EntryComposerDialog.Date
-            AlertDialog(onDismissRequest = ui::closeDialog, title = { Text(if (date) "记账日期" else "记账时间") }, text = {
+            val capture = draft.capture != null
+            AlertDialog(onDismissRequest = ui::closeDialog, title = { Text(if (capture) "交易日期和时间" else if (date) "记账日期" else "记账时间") }, text = {
                 Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (date) FinanceTextField(draft.date, { ui.dialogError = null; onChange(EditorChange.Date(it)) }, "日期 YYYY-MM-DD", busy)
-                    else FinanceTextField(draft.time, { ui.dialogError = null; onChange(EditorChange.Time(it)) }, "时间 HH:mm:ss", busy)
+                    if (capture || date) FinanceTextField(draft.date, { ui.dialogError = null; onChange(EditorChange.Date(it)) }, "日期 YYYY-MM-DD", busy)
+                    if (capture || !date) FinanceTextField(draft.time, { ui.dialogError = null; onChange(EditorChange.Time(it)) }, "时间 HH:mm:ss", busy)
                     ui.dialogError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 }
             }, confirmButton = { TextButton(onClick = {
                 try {
-                    validateOccurrence(draft.date + "T" + if (draft.time.length == 5) draft.time + ":00" else draft.time)
+                    validateOccurrence(draft.occurrence)
                     ui.closeDialog()
                 } catch (error: DomainException) { ui.dialogError = error.message }
             }, enabled = !busy) { Text("完成") } })

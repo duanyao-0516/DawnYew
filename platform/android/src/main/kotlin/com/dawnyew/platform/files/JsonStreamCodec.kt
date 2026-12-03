@@ -123,11 +123,11 @@ object JsonStreamCodec {
             checkCancelled(); g.writeEndObject(); writeManifest(g, counts, hash.finishHex()); g.writeEndObject(); g.flush()
         }
     }
-    private fun writePrefix(g: JsonGenerator, datasetId: String, createdAt: String, formatVersion: Int = 2) {
+    private fun writePrefix(g: JsonGenerator, datasetId: String, createdAt: String, formatVersion: Int = BackupProtocol.CURRENT_VERSION) {
         g.writeStartObject(); g.writeStringField("format", BackupProtocol.FORMAT); g.writeNumberField("formatVersion", formatVersion)
         g.writeStringField("datasetId", datasetId); g.writeStringField("createdAt", createdAt)
     }
-    private fun writeManifest(g: JsonGenerator, counts: Map<String, Long>, digest: String, formatVersion: Int = 2) {
+    private fun writeManifest(g: JsonGenerator, counts: Map<String, Long>, digest: String, formatVersion: Int = BackupProtocol.CURRENT_VERSION) {
         g.writeObjectFieldStart("manifest"); g.writeNumberField("canonicalizationVersion", 1); g.writeObjectFieldStart("counts")
         BackupProtocol.entityTypes(formatVersion).forEach { g.writeStringField(it, counts.getValue(it).toString()) }
         g.writeEndObject(); g.writeStringField("sha256", digest); g.writeEndObject()
@@ -217,7 +217,7 @@ object JsonStreamCodec {
             if (seen != rootFields) invalid("备份字段不完整")
             if (text(root.getValue("format")) != BackupProtocol.FORMAT) invalid("不是 DawnYew 完整备份")
             val result = BackupDocument(text(root.getValue("datasetId")), text(root.getValue("createdAt")), emptyMap(), counts,
-                text(manifest.getValue("sha256")), version(root.getValue("formatVersion"), setOf(1,2)), version(manifest.getValue("canonicalizationVersion"), setOf(1)))
+                text(manifest.getValue("sha256")), version(root.getValue("formatVersion"), (1..BackupProtocol.CURRENT_VERSION).toSet()), version(manifest.getValue("canonicalizationVersion"), setOf(1)))
             val expectedTypes = BackupProtocol.entityTypes(result.formatVersion).toSet()
             if (entityTypes != expectedTypes || counts.keys != expectedTypes) invalid("备份实体或计数集合与版本不一致")
             validateId(result.datasetId); validateUtc(result.createdAt); validateDigest(result.sha256)

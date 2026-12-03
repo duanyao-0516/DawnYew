@@ -86,7 +86,7 @@ class PaddleOCR private constructor(
         return recognizeResult { engine.run(imageBytes) }
     }
 
-    private suspend fun recognizeResult(runEngine: () -> OCREngineResult): OCRRunResult {
+    private suspend fun recognizeResult(runEngine: suspend () -> OCREngineResult): OCRRunResult {
         return withContext(Dispatchers.IO) {
             val result = runEngine()
             OCRRunResult(

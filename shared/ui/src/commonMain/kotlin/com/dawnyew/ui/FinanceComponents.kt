@@ -28,6 +28,12 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextOverflow
 import com.dawnyew.core.Money
+import com.dawnyew.ui.resources.Res
+import com.dawnyew.ui.resources.feature_deferred
+import com.dawnyew.ui.resources.feature_home_panels
+import com.dawnyew.ui.resources.feature_statistics_panels
+import com.dawnyew.ui.resources.feature_toolbox
+import org.jetbrains.compose.resources.painterResource
 
 internal val LocalCompactAmounts = staticCompositionLocalOf { false }
 internal fun summaryAmount(amount: Long, compact: Boolean): String = Money.format(amount).let { if (compact) it.trimEnd('0').trimEnd('.') else it }
@@ -96,7 +102,15 @@ internal fun financeDifferenceText(a: Long, b: Long): String = runCatching {
 }
 
 @Composable private fun FeatureIcon(title: String) {
-    AppGlyph(title, Modifier.size(36.dp))
+    val artwork = when (title) {
+        "工具箱" -> Res.drawable.feature_toolbox
+        "待扣款" -> Res.drawable.feature_deferred
+        "主页面板" -> Res.drawable.feature_home_panels
+        "统计面板" -> Res.drawable.feature_statistics_panels
+        else -> null
+    }
+    if (artwork == null) AppGlyph(title, Modifier.size(36.dp))
+    else Image(painterResource(artwork), contentDescription = null, modifier = Modifier.size(36.dp))
 }
 
 @Composable internal fun FeatureGrid(items: List<Pair<String, String?>>, vertical: Boolean = false, onOpen: (String) -> Unit) {

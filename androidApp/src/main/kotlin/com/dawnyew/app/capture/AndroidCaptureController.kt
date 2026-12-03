@@ -1,16 +1,16 @@
 package com.dawnyew.app.capture
 
 import android.Manifest
-import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.AlertDialog
+import android.app.NotificationManager
 import android.app.StatusBarManager
 import android.content.ComponentName
 import android.content.Intent
+import android.content.SharedPreferences
 import android.graphics.drawable.Icon
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
-import android.view.accessibility.AccessibilityManager
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
@@ -19,6 +19,8 @@ import androidx.lifecycle.LifecycleEventObserver
 import com.dawnyew.app.DawnYewApplication
 import com.dawnyew.app.R
 import com.dawnyew.presentation.CapturePlatform
+import com.dawnyew.presentation.FloatingBallStyle
+import com.dawnyew.presentation.FloatingNotificationKind
 import kotlinx.coroutines.flow.update
 
 /** Registers launchers with the Activity, while services own their independent lifetimes. */
@@ -29,6 +31,9 @@ internal class AndroidCaptureController(
     override val state = CaptureRuntime.settings
     private var enableAfterPermission = false
     private val floatingPreferences by lazy { FloatingCapturePreferences(activity) }
+    private val styleChanged = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (FloatingCapturePreferences.isStyleKey(key)) state.update { it.copy(floatingBallStyle = floatingPreferences.style) }
+    }
     private var resumeFloatingPermissions = false
     private var floatingSettingsDestination: FloatingSettingsDestination? = null
     private var floatingDisclosure: AlertDialog? = null
@@ -46,13 +51,14 @@ internal class AndroidCaptureController(
         } else if (destination == FloatingSettingsDestination.ACCESSIBILITY) {
             FloatingCaptureRuntime.message.value = when {
                 !floatingPreferences.enabled -> null
-                !accessibilityEnabled() -> "尚未启用无障碍服务，请在系统设置中打开「DawnYew 悬浮记账」。"
+                !accessibilityEnabled() -> "尚未启用无障碍服务，请在系统设置中打开「${activity.getString(R.string.floating_capture_service_label)}」。"
                 !FloatingCaptureRuntime.connected.value -> "授权已开启，正在等待系统连接悬浮记账服务。"
                 else -> null
             }
         }
         refresh()
     }
+    private val deferredPermission = activity.registerForActivityResult(ActivityResultContracts.RequestPermission()) { refresh() }
     private val permissionRequest = activity.registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         if (enableAfterPermission && !CapturePermissions.canObserve(activity)) {
             enableAfterPermission = false
@@ -63,19 +69,31 @@ internal class AndroidCaptureController(
 
     init {
         activity.lifecycle.addObserver(LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_DESTROY) { floatingDisclosure?.dismiss(); floatingDisclosure = null }
+            if (event == Lifecycle.Event.ON_CREATE) {
+                floatingPreferences.storage.registerOnSharedPreferenceChangeListener(styleChanged)
+                state.update { it.copy(floatingBallStyle = floatingPreferences.style) }
+            }
+            if (event == Lifecycle.Event.ON_DESTROY) {
+                floatingPreferences.storage.unregisterOnSharedPreferenceChangeListener(styleChanged)
+                floatingDisclosure?.dismiss(); floatingDisclosure = null
+            }
+            if (event == Lifecycle.Event.ON_RESUME && floatingPreferences.backgroundProtection) FloatingProtectionService.resume(activity)
         })
     }
 
     fun refresh() {
         FloatingCaptureNotifications.ensureChannels(activity)
+        FloatingCaptureAccessibilityService.refreshStatus()
         if (FloatingCaptureRuntime.connected.value && FloatingCaptureNotifications.canNotify(activity) &&
             FloatingCaptureRuntime.message.value == "授权已开启，正在等待系统连接悬浮记账服务。") FloatingCaptureRuntime.message.value = null
         FloatingCaptureRuntime.refresh(activity)
         val prefs = activity.getSharedPreferences(TILE_PREFERENCES, 0)
+        val manager = activity.getSystemService(NotificationManager::class.java)
         state.update { it.copy(
             mediaPermission = CapturePermissions.hasMedia(activity),
             notificationPermission = CapturePermissions.hasNotifications(activity),
+            deferredReminderAllowed = CapturePermissions.hasNotificationRuntimePermission(activity) && manager.areNotificationsEnabled() &&
+                manager.getNotificationChannel(DeferredReminders.CHANNEL_ID)?.importance != NotificationManager.IMPORTANCE_NONE,
             screenTileAdded = prefs.getBoolean(SCREEN_TILE, false),
             automaticTileAdded = prefs.getBoolean(AUTOMATIC_TILE, false),
         ) }
@@ -97,6 +115,7 @@ internal class AndroidCaptureController(
         floatingPreferences.enabled = enabled
         FloatingCaptureRuntime.message.value = null
         if (!enabled) {
+            FloatingServiceNotification.sync(activity, false)
             resumeFloatingPermissions = false
             floatingSettingsDestination = null
             floatingDisclosure?.dismiss(); floatingDisclosure = null
@@ -108,10 +127,60 @@ internal class AndroidCaptureController(
         }
     }
 
-    override fun setFloatingConfirmation(enabled: Boolean) {
+    override fun setFloatingPaused(paused: Boolean) {
+        if (!canUse() || !floatingPreferences.enabled) return
+        floatingPreferences.manuallyPaused = paused
+        if (!paused) FloatingProtectionService.resume(activity)
+        FloatingServiceNotification.sync(activity, true, waitingForSystem = !FloatingCaptureRuntime.connected.value)
+        FloatingCaptureRuntime.refresh(activity)
+    }
+
+    override fun restoreFloatingStatusNotification() {
+        if (!canUse() || !floatingPreferences.enabled) return
+        if (FloatingServiceNotification.allowed(activity)) FloatingServiceNotification.restore(activity)
+        else openFloatingNotificationSettings(FloatingNotificationKind.SERVICE)
+    }
+
+    override fun setFloatingProtection(enabled: Boolean) {
+        if (canUse()) FloatingProtectionService.setEnabled(activity, enabled)
+    }
+
+    override fun setFloatingAutoBook(enabled: Boolean) {
         if (!canUse()) return
-        floatingPreferences.confirmBeforeSave = enabled
+        if (enabled && !FloatingCaptureNotifications.canNotifyAutomatic(activity)) {
+            openFloatingNotificationSettings(FloatingNotificationKind.AUTOMATIC_RESULTS)
+            return
+        }
+        floatingPreferences.autoBook = enabled
         refresh()
+    }
+
+    override fun updateFloatingBallStyle(change: (FloatingBallStyle) -> FloatingBallStyle) {
+        if (!canUse()) return
+        val current = floatingPreferences.style
+        val next = change(current).bounded()
+        if (next != current) floatingPreferences.style = next
+    }
+
+    override fun openFloatingNotificationSettings(kind: FloatingNotificationKind) {
+        if (!canUse()) return
+        val channel = when (kind) {
+            FloatingNotificationKind.SERVICE -> { FloatingServiceNotification.ensureChannel(activity); FloatingServiceNotification.CHANNEL }
+            FloatingNotificationKind.REVIEW -> { FloatingReviewNotification.ensureChannel(activity); FloatingReviewNotification.CHANNEL }
+            FloatingNotificationKind.AUTOMATIC_RESULTS -> { FloatingCaptureNotifications.ensureChannels(activity); FloatingCaptureNotifications.AUTO_RESULT_CHANNEL }
+        }
+        val manager = activity.getSystemService(android.app.NotificationManager::class.java)
+        val settings = if (CapturePermissions.hasNotificationRuntimePermission(activity) && manager.areNotificationsEnabled())
+            Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_CHANNEL_ID, channel)
+        else Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+        openFloatingSettings(FloatingSettingsDestination.STATUS, settings.putExtra(Settings.EXTRA_APP_PACKAGE, activity.packageName))
+    }
+
+    override fun checkFloatingConnection() {
+        if (!canUse()) return
+        if (floatingPreferences.enabled && accessibilityEnabled() && !FloatingCaptureRuntime.connected.value) {
+            openFloatingSettings(FloatingSettingsDestination.ACCESSIBILITY, Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        } else requestFloatingPermissions()
     }
 
     override fun requestFloatingPermissions() {
@@ -119,7 +188,26 @@ internal class AndroidCaptureController(
         FloatingCaptureNotifications.ensureChannels(activity)
         FloatingCaptureRuntime.message.value = null
         advanceFloatingPermissions()
+        FloatingCaptureAccessibilityService.refreshStatus()
         FloatingCaptureRuntime.refresh(activity)
+    }
+
+    override fun requestDeferredReminderPermission() {
+        if (!canUse()) return
+        DeferredReminders.ensureChannel(activity)
+        if (Build.VERSION.SDK_INT >= 33 && !CapturePermissions.hasNotificationRuntimePermission(activity)) {
+            val prefs = floatingPreferences.storage
+            if (!prefs.getBoolean("notification_prompt_seen", false) || activity.shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS)) {
+                prefs.edit().putBoolean("notification_prompt_seen", true).apply()
+                deferredPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                return
+            }
+        }
+        val manager = activity.getSystemService(NotificationManager::class.java)
+        val settings = if (manager.areNotificationsEnabled()) Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+            .putExtra(Settings.EXTRA_CHANNEL_ID, DeferredReminders.CHANNEL_ID) else Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+        val intent = settings.putExtra(Settings.EXTRA_APP_PACKAGE, activity.packageName)
+        if (intent.resolveActivity(activity.packageManager) != null) activity.startActivity(intent) else openAppSettings()
     }
 
     private fun advanceFloatingPermissions() {
@@ -148,18 +236,13 @@ internal class AndroidCaptureController(
         }
     }
 
-    private fun accessibilityEnabled(): Boolean {
-        val component = ComponentName(activity, FloatingCaptureAccessibilityService::class.java)
-        return activity.getSystemService(AccessibilityManager::class.java)
-            .getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
-            .any { info -> info.resolveInfo.serviceInfo.let { ComponentName(it.packageName, it.name) == component } }
-    }
+    private fun accessibilityEnabled() = FloatingCaptureRuntime.accessibilityEnabled(activity)
 
     private fun showFloatingDisclosure() {
         if (floatingDisclosure != null) return
         floatingDisclosure = AlertDialog.Builder(activity)
             .setTitle(R.string.floating_capture_permission_title)
-            .setMessage(R.string.floating_capture_permission_explanation)
+            .setMessage(activity.getString(R.string.floating_capture_permission_explanation, activity.getString(R.string.floating_capture_service_label)))
             .setNegativeButton("暂不开启", null)
             .setPositiveButton("前往系统授权") { _, _ ->
                 if (canUse()) openFloatingSettings(FloatingSettingsDestination.ACCESSIBILITY, Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
@@ -180,7 +263,7 @@ internal class AndroidCaptureController(
         }
     }
 
-    private enum class FloatingSettingsDestination { NOTIFICATIONS, ACCESSIBILITY }
+    private enum class FloatingSettingsDestination { NOTIFICATIONS, ACCESSIBILITY, STATUS }
 
     override fun setAutomaticCapture(enabled: Boolean) {
         if (!canUse()) return
@@ -221,7 +304,7 @@ internal class AndroidCaptureController(
         val component = ComponentName(activity, if (automatic) AutomaticCaptureTileService::class.java else ScreenCaptureTileService::class.java)
         try {
             activity.getSystemService(StatusBarManager::class.java).requestAddTileService(component,
-                if (automatic) "自动记账" else "截屏记账", Icon.createWithResource(activity, R.drawable.ic_capture_shortcut), activity.mainExecutor) { result ->
+                if (automatic) "自动记账" else "截屏记账", Icon.createWithResource(activity, R.drawable.ic_dawnyew_tile), activity.mainExecutor) { result ->
                 val added = result == StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED || result == StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED
                 if (added) activity.getSharedPreferences(TILE_PREFERENCES, 0).edit().putBoolean(if (automatic) AUTOMATIC_TILE else SCREEN_TILE, true).apply()
                 refresh()

@@ -16,4 +16,5 @@ package com.paddle.ocr
 
 data class EngineConfig(
     val numThreads: Int = 4,
+    val lineWorkers: Int = 1,
 )

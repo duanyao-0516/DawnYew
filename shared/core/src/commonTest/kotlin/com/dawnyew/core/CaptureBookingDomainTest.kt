@@ -13,12 +13,13 @@ class CaptureBookingDomainTest {
     }
     private val engine = DomainEngine(env)
     private val capturedAt = "2026-10-25T11:30:00"
+    private val transactionTime = "2026-10-24T10:13:42"
 
     // Decode the public command wire contract so the first test can fail at runtime before
     // the new command subtype exists, rather than failing compilation on a missing symbol.
     private fun record(state: LedgerState, direction: Direction = Direction.EXPENSE,
                        fingerprint: String = "a".repeat(64), ledgerId: String? = null,
-                       categoryId: String? = null, occurrence: String? = null,
+                       categoryId: String? = null, occurrence: String? = transactionTime,
                        amount: Long = 1234, datasetId: String = state.datasetId): Command = Json.decodeFromJsonElement(buildJsonObject {
         put("type", "RecordCapture"); put("datasetId", datasetId); put("amountMinor", amount)
         put("direction", direction.name); put("capturedAt", capturedAt); put("fingerprint", fingerprint)
@@ -33,7 +34,7 @@ class CaptureBookingDomainTest {
         put("creationOperationId", creationOperationId); put("expectedRevision", revision)
     })
 
-    @Test fun defaultBookingUsesPreferredLedgerOtherCategoryAndCapturedTime() {
+    @Test fun defaultBookingUsesPreferredLedgerOtherCategoryAndTheVerifiedTransactionTime() {
         var state = engine.initialState()
         state = engine.apply(state, Command.CreateLedger("旅行"), env.id()).state
         val ledger = state.ledgers.last()
@@ -43,18 +44,39 @@ class CaptureBookingDomainTest {
         val entry = result.state.entries.single()
         assertEquals(ledger.id, entry.ledgerId)
         assertEquals("其他支出", result.state.categories.single { it.id == entry.categoryId }.name)
-        assertEquals(capturedAt, entry.occurrence)
+        assertEquals(transactionTime, entry.occurrence)
         assertEquals(1234, entry.amountMinor)
         assertEquals(EntryKind.EXPENSE, entry.kind)
         assertEquals(OriginKind.OCR, entry.originKind)
         assertEquals(operationId, entry.creationOperationId)
         assertEquals("a".repeat(64), entry.captureFingerprint)
         assertEquals("offline-v1", entry.captureEngineVersion)
-        assertTrue(entry.note.contains("截图时间"))
+        assertFalse(entry.note.contains("截图时间"))
         assertTrue(entry.note.contains("默认账本"))
         assertTrue(entry.note.contains("默认分类"))
         assertEquals(listOf(entry.id), result.resultIds)
         assertEquals("RecordCapture", result.state.receipts.last().commandType)
+    }
+
+    @Test fun incompleteTransactionTimesNeverCreateAnEntryFromTheCaptureClock() {
+        val state = engine.initialState()
+        for (missing in listOf(null, "", "2026-10-24", "2026-10-24T12:03")) {
+            val failure = assertFailsWith<DomainException> { engine.apply(state, record(state, occurrence = missing), env.id()) }
+            assertEquals(ErrorCode.VALIDATION, failure.code)
+        }
+    }
+
+    @Test fun historicalReceiptWithoutExplicitTimeCanStillBeReplayed() {
+        val state = engine.initialState()
+        val id = env.id()
+        val recorded = engine.apply(state, record(state, occurrence = capturedAt), id)
+        val historicalCommand = record(state, occurrence = null)
+        val historicalFields = Json { encodeDefaults = true }.encodeToJsonElement(historicalCommand).jsonObject - "duplicateReviewVersion"
+        val digest = Sha256.hex(JsonObject(historicalFields).toString().encodeToByteArray())
+        val historical = recorded.state.copy(receipts = recorded.state.receipts.map { it.copy(payloadDigest = digest) })
+        val replay = engine.apply(historical, historicalCommand, id)
+        assertEquals(historical, replay.state)
+        assertEquals(recorded.resultIds, replay.resultIds)
     }
 
     @Test fun explicitIncomeSelectionsPreservePositiveAmountAndRecognizedOccurrence() {
@@ -114,7 +136,9 @@ class CaptureBookingDomainTest {
     @Test fun sameDayAmountWithDifferentImageRemainsTwoRealTransactions() {
         var state = engine.initialState()
         state = engine.apply(state, record(state), env.id()).state
-        state = engine.apply(state, record(state, fingerprint = "b".repeat(64)), env.id()).state
+        val second = record(state, fingerprint = "b".repeat(64)) as Command.RecordCapture
+        assertFailsWith<DomainException> { engine.apply(state, second, env.id()) }
+        state = engine.apply(state, second.copy(duplicateReviewVersion = state.contentVersion), env.id()).state
         assertEquals(2, state.entries.size)
     }
 

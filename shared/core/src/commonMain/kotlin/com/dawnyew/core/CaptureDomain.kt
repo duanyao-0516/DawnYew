@@ -11,7 +11,7 @@ internal fun recordCapture(original: LedgerState, command: Command.RecordCapture
     validateDigest(command.fingerprint)
     if (command.engineVersion.isBlank()) invalid("识别引擎版本无效")
     validateOccurrence(command.capturedAt)
-    val occurrence = command.occurrence?.takeIf { it.isNotBlank() } ?: command.capturedAt
+    val occurrence = command.occurrence ?: invalid("请先补全交易日期和时间（含秒）")
     validateOccurrence(occurrence)
     if (occurrence > env.localNow()) invalid("不能记录未来发生的账单")
     if (command.note.contains('\u0000')) invalid("备注不能含空字符")
@@ -21,6 +21,7 @@ internal fun recordCapture(original: LedgerState, command: Command.RecordCapture
     original.entries.firstOrNull { it.captureFingerprint == command.fingerprint }?.let {
         return Mutation(original, listOf(it.id))
     }
+    requireCaptureDuplicateReview(original, command.amountMinor, occurrence, command.duplicateReviewVersion)
     val availableLedgers = original.ledgers.filterNot { it.archived }
     val preferredLedger = original.preferences.firstOrNull { it.key == "lastLedgerId" }?.value
     val ledger = if (command.ledgerId != null) {
@@ -31,21 +32,15 @@ internal fun recordCapture(original: LedgerState, command: Command.RecordCapture
 
     var state = original
     val availableCategories = state.categories.filter { it.ledgerId == ledger.id && it.direction == command.direction && it.enabled }
-    val otherName = if (command.direction == Direction.INCOME) "其他收入" else "其他支出"
     val category = if (command.categoryId != null) {
         availableCategories.firstOrNull { it.id == command.categoryId } ?: invalid("所选分类已不可用或收支类型不符，请重新选择")
-    } else availableCategories.firstOrNull { it.name == otherName }
-        ?: availableCategories.minWithOrNull(compareBy<Category> { it.sortOrder }.thenBy { it.id })
+    } else selectCaptureCategory(availableCategories, ledger.id, command.direction, null)
         ?: run {
             // Preserve disabled user categories; create an unused name in the same direction.
-            val names = state.categories.filter { it.ledgerId == ledger.id && it.direction == command.direction }.map { it.name }.toSet()
-            var name = "截图记账"
-            var suffix = 2
-            while (name in names) { name = "截图记账${suffix++}" }
+            val name = captureFallbackCategoryName(state.categories, ledger.id, command.direction)
             Category(env.id(), ledger.id, command.direction, name).also { state = state.copy(categories = state.categories + it) }
         }
     val decisions = buildList {
-        if (command.occurrence.isNullOrBlank()) add("时间采用截图时间")
         if (command.ledgerId == null) add("默认账本：${ledger.name}")
         if (command.categoryId == null) add("默认分类：${category.name}")
     }
@@ -63,6 +58,15 @@ internal fun recordCapture(original: LedgerState, command: Command.RecordCapture
     }
     state = updateEntryAssociations(state, entry.id, EntryDetails(entry.id, accountId), emptyList())
     return Mutation(state, listOf(entry.id))
+}
+
+/** Name shown before consent and allocated inside the write if this ledger has no enabled category. */
+fun captureFallbackCategoryName(categories: List<Category>, ledgerId: String, direction: Direction): String {
+    val names = categories.filter { it.ledgerId == ledgerId && it.direction == direction }.map { it.name }.toSet()
+    var name = "截图记账"
+    var suffix = 2
+    while (name in names) name = "截图记账${suffix++}"
+    return name
 }
 
 /** Keep the decision record even when an OCR merchant string reaches the note limit. */
@@ -93,4 +97,10 @@ internal fun undoCapture(state: LedgerState, command: Command.UndoCapture, env: 
     val removed = entry.copy(deletionGroupId = group.id, revision = Money.add(entry.revision, 1), updatedAt = group.deletedAt)
     return Mutation(state.copy(entries = state.entries.map { if (it.id == entry.id) removed else it },
         deletionGroups = state.deletionGroups + group), listOf(entry.id))
+}
+
+internal fun requireCaptureDuplicateReview(state: LedgerState, amountMinor: Long, occurrence: String, reviewedVersion: Long?) {
+    val day = occurrence.substringBefore('T')
+    val possibleDuplicate = state.hasCaptureAmountMatch(amountMinor, day)
+    if (possibleDuplicate && reviewedVersion != state.contentVersion) conflict("发现同日同额的账目或待核通知，请重新核对是否另一笔交易")
 }

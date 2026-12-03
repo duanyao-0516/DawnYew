@@ -10,37 +10,92 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.dawnyew.presentation.CapturePlatform
+import com.dawnyew.presentation.FloatingNotificationKind
+import com.dawnyew.presentation.FloatingWindowState
 
-@Composable internal fun AutoCapturePage(platform: CapturePlatform, onChooseImage: () -> Unit) {
+@Composable internal fun AutoCapturePage(platform: CapturePlatform, onChooseImage: () -> Unit, openNotificationBooking: (() -> Unit)? = null) {
     val state by platform.state.collectAsState()
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        SettingsSection {
-            SettingsText("本机截图记账", "点击全局悬浮球即可识别并记账，也可使用截屏快捷按钮、系统截图监听或分享图片。截图仅在本机处理。")
-        }
-        SettingsSection("全局悬浮记账") {
-            SettingItem("显示悬浮球", "在其他 App 看到账单时点一下悬浮球，即可截取当前画面并离线识别。拖动可调整位置。",
+        SettingsSection("悬浮记账") {
+            SettingItem("显示悬浮球", if (state.floatingBallStyle.expandBeforeCapture) "点按展开，再点截屏。拖动可调整停靠位置。" else "点按截屏，拖动可调整停靠位置。",
                 onClick = { platform.setFloatingCapture(!state.floatingEnabled) }, trailing = {
                     CompactFinanceSwitch(state.floatingEnabled, platform::setFloatingCapture, modifier = Modifier.semantics { contentDescription = "全局悬浮记账开关" })
                 })
+            if (state.floatingEnabled) {
+                SettingsDivider()
+                val windowStatus = when (state.floatingWindowState) {
+                    FloatingWindowState.OFF -> "已关闭"
+                    FloatingWindowState.PAUSED -> "已手动暂停"
+                    FloatingWindowState.FULLSCREEN_HIDDEN -> "全屏期间已隐藏"
+                    FloatingWindowState.PERMISSION_REQUIRED -> "需要无障碍授权"
+                    FloatingWindowState.WAITING_FOR_SERVICE -> "等待系统连接"
+                    FloatingWindowState.LOCKED -> "息屏或锁屏，已暂停"
+                    FloatingWindowState.WAITING_FOR_WINDOW -> "窗口尚未显示"
+                    FloatingWindowState.BALL_VISIBLE -> "悬浮球已显示"
+                    FloatingWindowState.PROCESSING -> "正在处理截图"
+                    FloatingWindowState.REVIEW_VISIBLE -> "核对面板已显示"
+                }
+                SettingItem("悬浮窗口状态", state.floatingMessage ?: "锁屏时暂停，解锁后恢复。点此检查截屏与通知权限。",
+                    value = windowStatus, onClick = platform::checkFloatingConnection)
+                SettingsDivider()
+                val paused = state.floatingWindowState == FloatingWindowState.PAUSED
+                SettingItem(if (paused) "恢复悬浮球" else "暂停悬浮球",
+                    if (paused) "按当前设置重新显示悬浮球。" else "暂时收起悬浮球，可在此恢复。",
+                    onClick = { platform.setFloatingPaused(!paused) })
+            }
             SettingsDivider()
-            SettingItem("保存前确认一次", "默认识别后直接保存；开启后先显示全局确认面板，可调整金额和收支方向再保存。",
-                onClick = { platform.setFloatingConfirmation(!state.floatingConfirmBeforeSave) }, trailing = {
-                    CompactFinanceSwitch(state.floatingConfirmBeforeSave, platform::setFloatingConfirmation, modifier = Modifier.semantics { contentDescription = "悬浮记账保存前确认开关" })
+            SettingItem("添加截屏记账按钮", "可放在下拉快捷设置中，和静音按钮放在一起。小猫没出现时，点它并确认系统截屏授权，即可识别当前页面。",
+                value = if (state.screenTileAdded) "已添加" else "添加", onClick = { platform.requestTile(false) })
+            if (state.floatingWindowState == FloatingWindowState.WAITING_FOR_SERVICE) {
+                SettingsText("授权已开启，系统正在连接", "可先用下拉的「截屏记账」。若一直未恢复，点「悬浮窗口状态」可直接进入系统设置，重新开启本版本的悬浮记账服务。")
+            }
+            SettingsDivider()
+            SettingItem("高置信账单自动保存", "仅当成功状态、收支与交易时间清晰，且金额与标明人民币的实收或实付金额一致，才可自动保存。结果通知需设为高重要性，保存后可从通知撤销。",
+                onClick = { platform.setFloatingAutoBook(!state.floatingAutoBook) }, trailing = {
+                    CompactFinanceSwitch(state.floatingAutoBook, platform::setFloatingAutoBook)
                 })
             SettingsDivider()
-            SettingItem("悬浮记账权限", "需要记账结果通知及系统无障碍截屏授权", value = if (state.floatingConnected) "已连接" else "设置", onClick = platform::requestFloatingPermissions)
-            SettingsText("使用说明", "仅点击时截取一张画面，不读取界面节点、不代替操作其他 App。缺少日期时采用截图时间，账本与分类使用默认选择；保存后可从通知查看、修改或撤销。启用应用锁时先解锁账本，再继续入账。")
-            SettingsText("运行状态", when {
-                !state.floatingEnabled -> "未开启。打开开关并完成系统授权后，悬浮球才会显示。"
-                state.floatingMessage != null -> state.floatingMessage.orEmpty()
-                state.floatingConnected -> "悬浮球已连接，可切换到目标 App 点击记账。锁屏时自动隐藏。"
-                else -> "等待系统无障碍服务连接，请完成系统授权。"
-            })
+            SettingsText("核对账单", "截图仅在手机内存中离线处理。收到待核对通知后可查看、修改或确认账目；金额或收支不明确时需手动补全。")
         }
-        SettingsSection("截屏记账") {
-            SettingItem("添加截屏记账按钮", "下拉通知栏点「截屏记账」，授权后截取当前页面，不在相册留下截图。", value = if (state.screenTileAdded) "已添加" else "添加", onClick = { platform.requestTile(false) })
+        if (openNotificationBooking != null) SettingsSection("通知记账") {
+            SettingItem("通知账单", "选择支付宝、银行或短信通知来源，核对到账和扣款。", onClick = openNotificationBooking)
+        }
+        FloatingBallSettings(state.floatingBallStyle, platform::updateFloatingBallStyle)
+        SettingsSection("后台与通知") {
+            val statusLabel = when {
+                !state.floatingEnabled -> "浮球已关闭"
+                !state.floatingStatusNotificationAllowed -> "系统通知已关闭"
+                state.floatingStatusNotificationPosted -> "已发布"
+                state.floatingStatusNotificationHidden -> "已手动隐藏"
+                else -> "尚未发布"
+            }
+            SettingItem("常驻通知", "划掉这条静默通知后，悬浮球仍可使用。再次开启悬浮球会恢复通知。",
+                value = statusLabel, onClick = { platform.openFloatingNotificationSettings(FloatingNotificationKind.SERVICE) })
+            if (state.floatingEnabled && state.floatingStatusNotificationAllowed && !state.floatingStatusNotificationPosted) {
+                SettingsDivider()
+                SettingItem("重新显示通知", "在通知栏显示悬浮球的暂停、恢复和关闭操作。", onClick = platform::restoreFloatingStatusNotification)
+            }
             SettingsDivider()
-            SettingsText("使用方法", "先打开支付账单，再下拉通知栏点击快捷按钮。每次截屏都由系统确认，完成后立即停止；不支持截图的页面仍受系统保护。")
+            SettingItem("状态通知权限", "管理系统通知权限和「悬浮球运行状态」渠道。",
+                value = if (state.floatingStatusNotificationAllowed) "已允许" else "去开启",
+                onClick = { platform.openFloatingNotificationSettings(FloatingNotificationKind.SERVICE) })
+            SettingsDivider()
+            SettingItem("待核对提醒", "允许弹出通知后，可直接从通知确认或打开面板修改。免打扰和系统通知设置会影响弹出。", value = state.floatingAlertStatus,
+                onClick = { platform.openFloatingNotificationSettings(FloatingNotificationKind.REVIEW) })
+            SettingsDivider()
+            SettingItem("自动入账结果", "频道关闭或降为普通提醒时，每笔账单都需核对。免打扰与系统设置会影响提醒方式。",
+                value = state.floatingAutoResultStatus, onClick = { platform.openFloatingNotificationSettings(FloatingNotificationKind.AUTOMATIC_RESULTS) })
+            SettingsDivider()
+            SettingItem("后台保护", when {
+                state.floatingProtectionRunning -> "正在运行。在支持划除的系统上，划掉状态通知会结束保护。"
+                state.floatingProtectionNeedsResume -> "系统已停止服务。点此恢复，或关闭右侧开关。"
+                state.floatingProtectionEnabled -> "已开启，恢复悬浮球后继续保护。"
+                else -> "使用一条静默通知维持悬浮记账，可在此关闭。"
+            }, onClick = { platform.setFloatingProtection(state.floatingProtectionNeedsResume || !state.floatingProtectionEnabled) }, trailing = {
+                CompactFinanceSwitch(state.floatingProtectionEnabled, platform::setFloatingProtection, modifier = Modifier.semantics { contentDescription = "后台保护开关" })
+            })
+            SettingsDivider()
+            SettingItem("后台运行设置", "重启解锁后系统会重新连接已授权服务。若手机限制后台，可在系统设置中允许本应用自启动、调整耗电限制。", onClick = platform::openAppSettings)
         }
         SettingsSection("自动记账") {
             SettingItem("识别新系统截图", "开启后使用系统截图快捷键。识别结果通过通知打开核对；启用应用锁时，解锁后才读取图片。",

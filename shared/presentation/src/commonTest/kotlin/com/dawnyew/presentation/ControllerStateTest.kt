@@ -4,6 +4,8 @@ import com.dawnyew.core.*
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.*
 import kotlin.test.*
 
@@ -14,7 +16,8 @@ class ControllerStateTest {
     private class Environment:DomainEnvironment {
         private var next=0
         override fun id()="operation-${next++}"
-        override fun localNow()="2026-10-18T12:00:00"
+        var local = "2026-10-18T12:00:00"
+        override fun localNow()=local
         override fun utcNow()="2026-10-18T04:00:00Z"
         override fun normalize(value:String)=value
     }
@@ -68,10 +71,68 @@ class ControllerStateTest {
         override suspend fun replace(state:LedgerState) {this.state.value=state}
         override suspend fun close()=Unit
     }
+    @Test fun readinessObserverNavigatesWithRestoredScopeOnColdStartAndDatasetSwitch() = runTest {
+        val repo = Repository(data).apply { state.value = null }
+        val app = AppController(repo, Environment(), backgroundScope)
+        runCurrent()
+        val observedScopes = mutableListOf<Set<String>>()
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+            app.ui.collect { state ->
+                if (state.dataset != null) {
+                    observedScopes += app.navigation.value.homeScope.ledgerIds
+                    app.finance.open("自动")
+                }
+            }
+        }
+        repo.state.value = data
+        runCurrent()
+        assertEquals(listOf(setOf("l1")), observedScopes)
+        assertEquals("自动", app.navigation.value.page)
+        repo.state.value = data.copy(datasetId = "replacement", ledgers = listOf(Ledger("l2", "新账本")))
+        runCurrent()
+        assertEquals(listOf(setOf("l1"), setOf("l2")), observedScopes)
+        assertEquals("自动", app.navigation.value.page)
+    }
+    @Test fun confirmedOrderSelectionStaysWithOneExpenseAndClearsWhenTheAmountChanges() = runTest {
+        val order = DeferredOrder("order", "l1", 2586, "2026-10-10")
+        val repo = Repository(data.copy(deferredOrders = listOf(order)))
+        val app = AppController(repo, Environment(), backgroundScope)
+        runCurrent()
+        app.beginEditor("l1")
+        app.change(EditorChange.Amount("25.86"))
+        app.change(EditorChange.DeferredOrder(order.id, finish = true))
+        val command = assertIs<Command.WithDeferredSettlement>(app.editor.value!!.command())
+        assertEquals(order.id, command.orderId)
+        assertTrue(command.finish)
+        assertEquals(2586, assertIs<Command.SaveEntry>(command.booking).amountMinor)
+        app.change(EditorChange.Amount("20.00"))
+        assertNull(app.editor.value!!.deferredOrderId)
+        assertIs<Command.SaveEntry>(app.editor.value!!.command())
+    }
+
+    @Test fun deferredCaptureReopensExistingOrderOrKeepsOnlyTheCurrentUnconfirmedDraft() = runTest {
+        val image = "a".repeat(64)
+        val order = DeferredOrder("order", "l1", 2586, "2026-10-10", fingerprint = image)
+        val repo = Repository(data.copy(deferredOrders = listOf(order)))
+        val app = AppController(repo, Environment(), backgroundScope)
+        runCurrent()
+        val draft = DeferredCaptureDraft(fingerprint = "b".repeat(64), countdown = "9天后")
+        app.openDeferredCapture(draft)
+        assertEquals("待扣款", app.navigation.value.page)
+        assertEquals(draft, app.deferred.capture.value)
+        assertTrue(repo.calls.isEmpty())
+        app.openDeferredCapture(DeferredCaptureDraft(fingerprint = image))
+        assertNull(app.deferred.capture.value)
+        assertEquals(order.id, app.finance.navigation.value.id)
+        app.openDeferredCapture(draft)
+        app.resetTransientState()
+        assertNull(app.deferred.capture.value)
+    }
+
     @Test fun controllerKeepsWholeDraftForNewObserverButNewProcessStartsEmpty()=runTest {
         val repo=Repository(data);val controller=AppController(repo,Environment(),backgroundScope);runCurrent()
-        controller.beginEditor("l1",capture=CaptureDraftUi("12.34",note="待确认",engineVersion="v1"))
-        runCurrent();controller.change(EditorChange.Note("已修改"));controller.change(EditorChange.Confirmed(true))
+        controller.beginEditor("l1",capture=CaptureDraftUi("12.34","2026-10-16T15:30:20",note="待确认",engineVersion="v1"))
+        runCurrent();controller.change(EditorChange.Note("已修改"));controller.change(EditorChange.Kind(EntryKind.EXPENSE));controller.change(EditorChange.Confirmed(true))
         val newObserver=controller.editor.value!!
         assertEquals("已修改",newObserver.note)
         assertTrue(newObserver.confirmed)
@@ -131,7 +192,7 @@ class ControllerStateTest {
     @Test fun duplicateWarningRequiresSeparateAcknowledgementButDoesNotDeleteOrBlockConfirmedSave()=runTest {
         val repo=Repository(data);repo.duplicateResult=CaptureDuplicateSummary(true,true,true);repo.duplicateGate=CompletableDeferred()
         val controller=AppController(repo,Environment(),backgroundScope);runCurrent()
-        controller.beginEditor("l1",capture=CaptureDraftUi("12.34","2026-10-17T12:00:00",fingerprint="image-hash"))
+        controller.beginEditor("l1",capture=CaptureDraftUi("12.34","2026-10-17T12:00:00",fingerprint="image-hash", direction=Direction.EXPENSE))
         assertTrue(controller.editor.value!!.duplicateCheckPending)
         controller.saveEditor(false) {};runCurrent();assertTrue(repo.calls.isEmpty())
         repo.duplicateGate!!.complete(Unit);runCurrent()
@@ -152,6 +213,98 @@ class ControllerStateTest {
         assertEquals(current.operationId,controller.editor.value!!.operationId)
         assertEquals("",controller.editor.value!!.note)
     }
+    @Test fun choosingAClockFillsFromOpeningTimeAcrossMidnightAndRequiresFreshConfirmation() = runTest {
+        val repo = Repository(data)
+        val environment = Environment().apply { local = "2026-10-18T23:59:42" }
+        val controller = AppController(repo, environment, backgroundScope)
+        runCurrent()
+        val bill = CaptureTimeCandidate("2026-10-16", "10:11:12", CaptureTimeSource.TRANSACTION)
+        val status = CaptureTimeCandidate(null, "17:30", CaptureTimeSource.SCREEN)
+        controller.beginEditor("l1", capture = CaptureDraftUi("12.34", bill.value, direction = Direction.EXPENSE,
+            warnings = listOf("须核对订单状态", "须核对时间"), timeWarnings = listOf("须核对时间"),
+            autoBookEligible = true, timeCandidates = listOf(bill, status)))
+        runCurrent()
+        assertEquals(listOf("须核对订单状态", "须核对时间"), controller.editor.value!!.visibleCaptureWarnings)
+        controller.change(EditorChange.Confirmed(true))
+        environment.local = "2026-10-19T00:00:05"
+        controller.change(EditorChange.CaptureTime(status))
+        val partial = controller.editor.value!!
+        assertEquals("2026-10-18T17:30:42", partial.occurrence)
+        assertTrue(partial.hasValidOccurrence)
+        assertFalse(partial.confirmed)
+        assertFalse(partial.capture!!.autoBookEligible)
+        assertEquals(listOf("须核对订单状态"), partial.visibleCaptureWarnings)
+        advanceTimeBy(150)
+        runCurrent()
+        controller.change(EditorChange.Confirmed(true))
+        assertEquals("2026-10-18T17:30:42", (controller.editor.value!!.command() as Command.SaveEntry).occurrence)
+        controller.change(EditorChange.Time("17:30:11"))
+        assertFalse(controller.editor.value!!.confirmed)
+        assertEquals(listOf(0..3, 5..6, 8..9), controller.editor.value!!.generatedTimeRanges)
+        controller.change(EditorChange.CaptureTime(bill))
+        advanceTimeBy(150)
+        runCurrent()
+        assertEquals(bill.value, controller.editor.value!!.occurrence)
+        assertFalse(controller.editor.value!!.confirmed)
+        assertTrue(repo.calls.isEmpty())
+    }
+
+    @Test fun aTimeOnlyProposalLaterThanOpeningCannotBeConfirmedUntilTheActualDateIsEntered() = runTest {
+        val repo = Repository(data)
+        val controller = AppController(repo, Environment(), backgroundScope)
+        runCurrent()
+        val clock = CaptureTimeCandidate(null, "23:59", CaptureTimeSource.SCREEN)
+        controller.beginEditor("l1", capture = CaptureDraftUi("12.34", direction = Direction.EXPENSE,
+            timeCandidates = listOf(clock)))
+        runCurrent()
+        controller.change(EditorChange.CaptureTime(clock))
+        advanceTimeBy(150)
+        runCurrent()
+        controller.change(EditorChange.Confirmed(true))
+        val future = controller.editor.value!!
+        assertTrue(future.futureCaptureTime)
+        assertFalse(future.confirmed)
+        assertFailsWith<DomainException> { future.copy(confirmed = true).command() }
+        assertTrue(repo.calls.isEmpty())
+        controller.change(EditorChange.Date("2026-10-17"))
+        advanceTimeBy(150)
+        runCurrent()
+        controller.change(EditorChange.Confirmed(true))
+        assertTrue(controller.editor.value!!.confirmed)
+        assertFalse(controller.editor.value!!.futureCaptureTime)
+    }
+
+    @Test fun unknownCaptureRequiresChoosingDirectionBeforeConfirmationAndSaving()=runTest {
+        val repo = Repository(data.copy(categories = data.categories + Category("income", "l1", Direction.INCOME, "收款")))
+        val controller = AppController(repo, Environment(), backgroundScope)
+        runCurrent()
+        controller.beginEditor("l1", capture = CaptureDraftUi("12.34"))
+        runCurrent()
+        controller.change(EditorChange.Ledger("l1"))
+        controller.change(EditorChange.Category("c1"))
+        controller.change(EditorChange.Confirmed(true))
+        assertNull(controller.editor.value?.categoryId)
+        assertFalse(controller.editor.value!!.confirmed)
+        controller.saveEditor(false) {}
+        runCurrent()
+        assertTrue(repo.calls.isEmpty())
+        controller.change(EditorChange.Kind(EntryKind.INCOME))
+        assertEquals("income", controller.editor.value?.categoryId)
+        controller.change(EditorChange.Date("2026-10-16"))
+        runCurrent()
+        controller.change(EditorChange.Time("18:35"))
+        controller.change(EditorChange.Confirmed(true))
+        assertFalse(controller.editor.value!!.confirmed)
+        controller.change(EditorChange.Time("18:35:16"))
+        advanceTimeBy(150)
+        runCurrent()
+        controller.change(EditorChange.Confirmed(true))
+        controller.saveEditor(false) {}
+        runCurrent()
+        val saved = assertIs<Command.SaveEntry>(repo.calls.single().first)
+        assertEquals(EntryKind.INCOME, saved.kind)
+    }
+
     @Test fun duplicateCheckFailureKeepsDraftAndCanBeRetried()=runTest {
         val repo=Repository(data);repo.duplicateFailure=true
         val controller=AppController(repo,Environment(),backgroundScope);runCurrent()

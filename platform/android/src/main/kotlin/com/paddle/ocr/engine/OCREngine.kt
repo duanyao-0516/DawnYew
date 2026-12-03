@@ -13,16 +13,27 @@
 // limitations under the License.
 
 // Modified by DawnYew on 2026-10-18: Reject oversized text-region sets before crop allocation.
+// Modified by DawnYew on 2026-12-01: Schedule independent line inputs within a bounded output budget.
 
 package com.paddle.ocr.engine
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.os.SystemClock
 import com.paddle.ocr.EngineConfig
 import com.paddle.ocr.PaddleOCRConfig
 import com.paddle.ocr.model.ModelConfig
 import com.paddle.ocr.model.OCRError
+import com.paddle.ocr.model.OCRBox
 import com.paddle.ocr.model.OCRResult
+import com.dawnyew.platform.ocr.OcrResourceLimits
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import org.opencv.core.Mat
 import com.paddle.ocr.postprocess.BoxSorter
 import com.paddle.ocr.postprocess.QuadTextCrop
 import com.paddle.ocr.util.BitmapUtils
@@ -35,6 +46,13 @@ class OCREngine(
     recModelAsset: String = "models/rec/inference.onnx",
     recConfigAsset: String = "models/rec/inference.yml",
 ) {
+    private val lineWorkers = engineConfig.lineWorkers.coerceIn(1, 4)
+    private class CropBatch {
+        val boxes = mutableListOf<OCRBox>()
+        val crops = mutableListOf<Mat>()
+        fun close() = crops.forEach { it.release() }
+    }
+
     private val ortManager = ORTSessionManager(context, engineConfig)
     private val detectionEngine: DetectionEngine
     private val recognitionEngine: RecognitionEngine
@@ -53,12 +71,12 @@ class OCREngine(
         recognitionEngine = RecognitionEngine(ortManager, configured.characterList)
     }
 
-    fun run(bitmap: Bitmap): OCREngineResult {
+    suspend fun run(bitmap: Bitmap): OCREngineResult {
         val srcMat = BitmapUtils.bitmapToBGRMat(bitmap)
         return runWithOwnedMat(srcMat)
     }
 
-    fun run(imageBytes: ByteArray): OCREngineResult {
+    suspend fun run(imageBytes: ByteArray): OCREngineResult {
         val srcMat = BitmapUtils.imdecodeBGR(imageBytes)
         if (srcMat.empty()) {
             srcMat.release()
@@ -67,7 +85,7 @@ class OCREngine(
         return runWithOwnedMat(srcMat)
     }
 
-    private fun runWithOwnedMat(srcMat: org.opencv.core.Mat): OCREngineResult {
+    private suspend fun runWithOwnedMat(srcMat: Mat): OCREngineResult {
         return try {
             run(srcMat)
         } finally {
@@ -75,7 +93,7 @@ class OCREngine(
         }
     }
 
-    private fun run(srcMat: org.opencv.core.Mat): OCREngineResult {
+    private suspend fun run(srcMat: Mat): OCREngineResult {
         val totalStart = System.currentTimeMillis()
         val detResult = detectionEngine.detect(srcMat)
         val boxes = detResult.boxes
@@ -112,52 +130,48 @@ class OCREngine(
         val perLineRecMs = mutableListOf<Long>()
         val batchSize = config.recBatchSize.coerceAtLeast(1)
 
-        var i = 0
-        while (i < sortedBoxes.size) {
-            val batchCrops = mutableListOf<org.opencv.core.Mat>()
-            val batchBoxIndices = mutableListOf<Int>()
-            var next = i
-            while (next < sortedBoxes.size && batchCrops.size < batchSize) {
-                val crop = QuadTextCrop.crop(srcMat, sortedBoxes[next])
-                if (crop.rows() > 0 && crop.cols() > 0) {
-                    batchCrops.add(crop)
-                    batchBoxIndices.add(next)
-                } else {
-                    crop.release()
-                }
-                next++
-            }
-
+        // Keep the original tensors: each single-line call retains its own unpadded width.
+        // Batches, including their results, stay in detector reading order.
+        val waveSize = if (batchSize == 1) lineWorkers else 1
+        val remaining = sortedBoxes.iterator()
+        while (remaining.hasNext()) {
+            currentCoroutineContext().ensureActive()
+            val wave = mutableListOf<CropBatch>()
             try {
-                if (batchCrops.isNotEmpty()) {
-                    val batchResult = recognitionEngine.recognize(batchCrops)
+                while (remaining.hasNext() && wave.size < waveSize) {
+                    val batch = CropBatch()
+                    wave.add(batch)
+                    while (remaining.hasNext() && batch.crops.size < batchSize) {
+                        val box = remaining.next()
+                        val crop = QuadTextCrop.crop(srcMat, box)
+                        if (crop.empty()) {
+                            crop.release()
+                        } else {
+                            batch.crops.add(crop)
+                            batch.boxes.add(box)
+                        }
+                    }
+                }
+                val batches = wave.filter { it.crops.isNotEmpty() }
+                val recStart = SystemClock.elapsedRealtime()
+                val readings = recognizeWave(batches)
+                totalRecMs += SystemClock.elapsedRealtime() - recStart
+                for ((index, batchResult) in readings.withIndex()) {
                     totalRecPreMs += batchResult.preprocessMs
                     totalRecInfMs += batchResult.inferenceMs
                     totalRecPostMs += batchResult.postprocessMs
-                    totalRecMs += batchResult.timeMs
                     recInputShapes.add(batchResult.inputShape)
-                    if (batchSize == 1) {
-                        perLineRecMs.add(batchResult.timeMs)
-                    }
-
-                    for (j in batchResult.texts.indices) {
-                        val boxIdx = batchBoxIndices[j]
-                        val (text, confidence) = batchResult.texts[j]
+                    if (batchSize == 1) perLineRecMs.add(batchResult.timeMs)
+                    for ((line, reading) in batchResult.texts.withIndex()) {
+                        val (text, confidence) = reading
                         if (confidence >= config.recScoreThresh) {
-                            allResults.add(
-                                OCRResult(
-                                    box = sortedBoxes[boxIdx],
-                                    text = text,
-                                    confidence = confidence,
-                                )
-                            )
+                            allResults.add(OCRResult(batches[index].boxes[line], text, confidence))
                         }
                     }
                 }
             } finally {
-                batchCrops.forEach { it.release() }
+                wave.forEach { it.close() }
             }
-            i = next
         }
 
         val totalElapsed = System.currentTimeMillis() - totalStart
@@ -183,7 +197,41 @@ class OCREngine(
         )
     }
 
+    private suspend fun recognizeWave(batches: List<CropBatch>): List<RecognitionEngine.RecognitionResult> {
+        if (batches.size < 2) return batches.map { recognitionEngine.recognize(it.crops) }
+        val widths = batches.map { batch -> batch.crops.sumOf { crop ->
+            (crop.cols().toLong() * OcrResourceLimits.RECOGNITION_HEIGHT + crop.rows() - 1) / crop.rows()
+        } }
+        val results = arrayOfNulls<RecognitionEngine.RecognitionResult>(batches.size)
+        for (group in boundedLineGroups(widths)) {
+            currentCoroutineContext().ensureActive()
+            if (group.size == 1) {
+                val index = group.single()
+                results[index] = recognitionEngine.recognize(batches[index].crops)
+            } else {
+                // Native inference cannot stop mid-call. Join all readers before the owner releases their Mats.
+                coroutineScope {
+                    group.map { index -> async(Dispatchers.Default) { recognitionEngine.recognize(batches[index].crops) } }
+                        .awaitAll().forEachIndexed { position, result -> results[group[position]] = result }
+                }
+            }
+        }
+        return results.map { checkNotNull(it) }
+    }
+
     fun release() {
         ortManager.release()
     }
+}
+
+/** The caller supplies up to four independent inputs. Each group bounds simultaneous classifier outputs. */
+internal fun boundedLineGroups(widths: List<Long>): List<List<Int>> {
+    val limit = 1200L
+    if (widths.sum() <= limit) return listOf(widths.indices.toList())
+    val groups = mutableListOf<MutableList<Int>>()
+    for (index in widths.indices.sortedByDescending { widths[it] }) {
+        val fitting = groups.firstOrNull { group -> group.sumOf { widths[it] } + widths[index] <= limit }
+        if (fitting == null) groups.add(mutableListOf(index)) else fitting.add(index)
+    }
+    return groups
 }

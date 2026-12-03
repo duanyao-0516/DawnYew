@@ -4,6 +4,9 @@ import androidx.compose.foundation.*
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -12,13 +15,22 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -30,6 +42,21 @@ import com.dawnyew.core.*
 import com.dawnyew.presentation.EditorChange
 import com.dawnyew.presentation.EditorDraft
 import kotlinx.coroutines.flow.collect
+
+@Composable private fun markedCaptureTime(value: String, ranges: List<IntRange>, offset: Int = 0, prefix: String = "",
+                                          onDarkSelection: Boolean = false): AnnotatedString {
+    val darkBackground = onDarkSelection || MaterialTheme.colorScheme.surface.luminance() < .5f
+    val generated = SpanStyle(color = if (darkBackground) Color(0xFFFFCE68) else Color(0xFF805200), fontWeight = FontWeight.Bold)
+    return buildAnnotatedString {
+        append(prefix)
+        append(value)
+        for (digits in ranges) {
+            val start = digits.first - offset
+            val end = digits.last + 1 - offset
+            if (start >= 0 && end <= value.length) addStyle(generated, prefix.length + start, prefix.length + end)
+        }
+    }
+}
 
 /** Observe the field's completed taps without consuming selection or text gestures. */
 @Composable private fun entryFieldInteractions(onClick: () -> Unit): MutableInteractionSource {
@@ -81,11 +108,11 @@ import kotlinx.coroutines.flow.collect
                     } },
                 )
                 Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(draft.date.substringAfter('-').replace('-', '.'),
+                    Text(markedCaptureTime(if (draft.capture != null) draft.date.ifBlank { "填写日期" } else draft.date.substringAfter('-').replace('-', '.'), draft.generatedTimeRanges),
                         Modifier.clickable(enabled = !busy) { onDialog(EntryComposerDialog.Date) }.heightIn(min = 22.dp).padding(horizontal = 4.dp, vertical = 2.dp)
                             .semantics { contentDescription = "编辑记账日期" },
                         style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp, lineHeight = 16.sp), color = MaterialTheme.colorScheme.primary)
-                    Text(draft.time.take(5),
+                    Text(markedCaptureTime(if (draft.capture != null) draft.time.ifBlank { "填写时间" } else draft.time.take(5), draft.generatedTimeRanges, offset = 11),
                         Modifier.clickable(enabled = !busy) { onDialog(EntryComposerDialog.Time) }.heightIn(min = 22.dp).padding(horizontal = 4.dp, vertical = 2.dp)
                             .semantics { contentDescription = "编辑记账时间" },
                         style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp, lineHeight = 16.sp), color = MaterialTheme.colorScheme.primary)
@@ -106,7 +133,8 @@ import kotlinx.coroutines.flow.collect
                     repeat(columns - row.size) { Spacer(Modifier.weight(1f)) }
                 }
             }
-            if (categories.isEmpty()) Text(if (draft.ledgerId == null) "先选择本次记账的账本" else "当前没有可用分类，请先在「我的」中创建", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+            if (draft.kind == null) Text("请选择收入或支出，再核对分类。", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+            else if (categories.isEmpty()) Text(if (draft.ledgerId == null) "先选择本次记账的账本" else "当前没有可用分类，请先在「我的」中创建", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
         }
     }
 }
@@ -173,21 +201,69 @@ import kotlinx.coroutines.flow.collect
     }
 }
 
-@Composable internal fun EntryOcrReview(draft: EditorDraft, busy: Boolean, onChange: (EditorChange) -> Unit, onRetry: () -> Unit) {
+@Composable internal fun EntryOcrReview(draft: EditorDraft, busy: Boolean, onChange: (EditorChange) -> Unit,
+                                        onRetry: () -> Unit, onEditTime: () -> Unit) {
     val capture = draft.capture ?: return
-    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer)) {
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text("截图识别草稿 · 尚未记账", fontWeight = FontWeight.SemiBold)
-            (capture.warnings + draft.duplicateMessages).forEach { Text(it, style = MaterialTheme.typography.bodyMedium) }
+            (draft.visibleCaptureWarnings + draft.duplicateMessages).forEach { Text(it, style = MaterialTheme.typography.bodyMedium) }
+            if (capture.timeCandidates.isNotEmpty()) {
+                val proposals = remember(capture.timeCandidates, draft.captureTimeReference) {
+                    capture.timeCandidates.map { it to draft.timeCompletion(it) }
+                }
+                Text("识别到的时间", style = MaterialTheme.typography.labelMedium)
+                val colors = MaterialTheme.colorScheme
+                val dark = colors.surface.luminance() < .5f
+                val selectedBackground = if (dark) colors.primaryContainer else colors.onPrimaryContainer
+                val selectedText = if (dark) colors.onPrimaryContainer else Color.White
+                Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(colors.surfaceContainerHigh).selectableGroup()) {
+                    proposals.forEachIndexed { index, (item, completion) ->
+                        val shown = (completion?.occurrence ?: item.value).replace('T', ' ')
+                        val selected = draft.selectedCaptureTime == item && draft.occurrence == completion?.occurrence
+                        val prefix = "${item.source.label} · "
+                        if (index > 0) HorizontalDivider(color = colors.outlineVariant)
+                        Row(Modifier.fillMaxWidth().background(if (selected) selectedBackground else Color.Transparent)
+                            .selectable(selected = selected, enabled = !busy, role = Role.RadioButton) {
+                                onChange(EditorChange.CaptureTime(item))
+                                if (completion == null) onEditTime()
+                            }.clearAndSetSemantics {
+                                contentDescription = prefix + shown
+                                completion?.hint?.let { stateDescription = "原图 ${item.value.replace('T', ' ')}。$it" }
+                            }.heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            RadioButton(selected = selected, onClick = null, enabled = !busy,
+                                colors = RadioButtonDefaults.colors(selectedColor = selectedText, unselectedColor = colors.secondary))
+                            Text(markedCaptureTime(shown, completion?.generatedRanges.orEmpty(),
+                                prefix = prefix, onDarkSelection = selected),
+                                style = MaterialTheme.typography.bodyMedium, color = if (selected) selectedText else colors.onSurface)
+                        }
+                    }
+                }
+                val current = listOf(draft.date, draft.time).filter { it.isNotBlank() }.joinToString(" ").ifEmpty { "待填写" }
+                Text(markedCaptureTime(current, draft.generatedTimeRanges, prefix = "当前填写  "), style = MaterialTheme.typography.bodySmall)
+                val hint = draft.selectedTimeCompletion?.hintFor(draft.occurrence)
+                if (hint != null) Text(hint, style = MaterialTheme.typography.bodySmall)
+                else if (draft.selectedCaptureTime == null && proposals.any { it.second?.generatedRanges?.isNotEmpty() == true })
+                    Text("着色数字由本机时间补全，请选中后核对。", style = MaterialTheme.typography.bodySmall)
+            }
+            if (draft.futureCaptureTime && draft.selectedTimeCompletion?.hintFor(draft.occurrence) == null)
+                Text("交易时间晚于本次核对时刻，请修改日期或时间。", color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall)
+            if (!draft.canConfirmOccurrence) TextButton(onClick = onEditTime, enabled = !busy) {
+                Text(if (draft.futureCaptureTime) "修改交易日期和时间" else "补填交易日期和时间")
+            }
             if (draft.duplicateCheckPending) Text("正在核对本机疑似重复记录…")
             draft.duplicateCheckError?.let { Text(it, color = MaterialTheme.colorScheme.error); TextButton(onClick = onRetry, enabled = !busy) { Text("重试核对") } }
-            val mayConfirm = !busy && !draft.duplicateCheckPending && draft.duplicateCheckError == null
+            val mayConfirm = !busy && draft.kind != null && draft.canConfirmOccurrence && !draft.duplicateCheckPending && draft.duplicateCheckError == null
             if (capture.duplicateWarning) Row(verticalAlignment = Alignment.CenterVertically) {
                 Checkbox(draft.duplicateAcknowledged, { onChange(EditorChange.DuplicateAcknowledged(it)) }, enabled = mayConfirm)
                 Text("我已核对疑似重复，仍要保留本次账单", Modifier.weight(1f))
             }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Checkbox(draft.confirmed, { onChange(EditorChange.Confirmed(it)) }, enabled = mayConfirm)
+            Row(Modifier.fillMaxWidth().toggleable(value = draft.confirmed, enabled = mayConfirm, role = Role.Checkbox,
+                onValueChange = { onChange(EditorChange.Confirmed(it)) }).heightIn(min = 48.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(draft.confirmed, onCheckedChange = null, modifier = Modifier.padding(horizontal = 12.dp), enabled = mayConfirm)
                 Text("我已核对金额、时间、账本和账单类型", Modifier.weight(1f))
             }
         }

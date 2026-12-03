@@ -23,10 +23,17 @@ fun validateState(state: LedgerState, normalize: (String) -> String = ::normaliz
     fun unique(values: List<String>, name: String) { ensure(values.size==values.toSet().size, "$name 标识重复") }
     fun validName(value: String, max: Int) { ensure(value==normalize(value.trim()) && codePointCount(value) in 1..max && value.none { it.code<32 }, "名称格式无效") }
     validateId(state.datasetId)
+    validateDeferredRelations(state)
     (state.ledgers.map { it.id } + state.categories.flatMap { listOf(it.id,it.ledgerId) } +
         state.entries.flatMap { listOfNotNull(it.id,it.ledgerId,it.categoryId,it.parentExpenseId,it.deletionGroupId,it.creationOperationId) } +
         state.deletionGroups.flatMap { listOf(it.id,it.rootEntryId) } + state.budgets.map { it.ledgerId } +
         state.importBatches.flatMap { listOf(it.id,it.submissionId) } + state.importMembers.flatMap { listOf(it.batchId,it.entryId) }).forEach(::validateId)
+    unique(state.notificationCandidates.map { it.id }, "通知候选")
+    val candidateIds = state.notificationCandidates.map { it.id }.toSet()
+    state.notificationCandidates.forEach { c ->
+        validateNotificationCandidate(c)
+        ensure(c.separateFrom.all { it in candidateIds }, "通知分笔标记引用了缺失的来源")
+    }
     unique(state.receipts.map { it.operationId },"操作回执")
     unique(state.ledgers.map { it.id },"账本"); unique(state.categories.map { it.id },"分类");unique(state.entries.map { it.id },"账单")
     unique(state.deletionGroups.map { it.id },"删除组");unique(state.sourceIdentities.map { it.id },"来源")

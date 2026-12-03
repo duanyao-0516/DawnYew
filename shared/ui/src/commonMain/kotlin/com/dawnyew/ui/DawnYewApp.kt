@@ -24,7 +24,7 @@ import com.dawnyew.presentation.*
 import kotlinx.coroutines.delay
 
 @OptIn(ExperimentalMaterial3Api::class)
-@Composable fun DawnYewApp(controller:AppController,actions:PlatformActions,lockEnabled:Boolean,captureDraft:CaptureDraftUi?=null,utilities:UtilityPlatform,onBackHandlerChanged:((()->Unit)?)->Unit={},onCaptureConsumed:()->Unit={}) {
+@Composable fun DawnYewApp(controller:AppController,actions:PlatformActions,lockEnabled:Boolean,captureDraft:CaptureDraftUi?=null,utilities:UtilityPlatform,notificationBookingPage:(@Composable (LedgerState) -> Unit)?=null,onBackHandlerChanged:((()->Unit)?)->Unit={},onCaptureConsumed:()->Unit={}) {
     val ui by controller.ui.collectAsState()
     val editor by controller.editor.collectAsState()
     val pendingOperation by controller.pendingOperation.collectAsState()
@@ -106,6 +106,7 @@ import kotlinx.coroutines.delay
         fun selectObject(id:String?) {if(id==null) controller.finance.back() else controller.finance.open(page,id)}
         fun openActivityId(family:ActivityFamily,id:String) {controller.finance.open(if(family==ActivityFamily.ENTRY) "账单详情" else "转账详情",id)}
         fun finishBack() {
+            if (page == "待扣款") controller.deferred.clearCapture()
             if(page=="记一笔") {controller.clearEditor();controller.navigate {it.copy(page=it.editorReturnPage)}}
             else if(!controller.finance.back()) controller.finance.selectTab(tab)
         }
@@ -191,7 +192,7 @@ import kotlinx.coroutines.delay
                     "SBTI 测试" -> SbtiPage(controller.sbti,registerSbtiBack)
                     "调色盘","尺子","噪音测量","做个决定","石头剪刀布" -> toolStates.SaveableStateProvider(page) {when(page) {"调色盘"->PalettePage();"尺子"->RulerPage(utilities,::requestBack);"噪音测量"->NoisePage(utilities);"做个决定"->DecisionPage();"石头剪刀布"->RockPaperScissorsPage()}}
                     "流水","明细" -> {val activityScope=financeNavigation.activityScope ?: scope.toActivityScope();ActivitiesPage(s,activities,activitySummary,activityScope,{controller.finance.loadActivities(activityScope,append=true)},{controller.finance.loadActivities(activityScope,force=true)},controller.finance::openActivity,controller.finance::updateActivities,actions::chooseScreenshot)}
-                    in statisticsRoutes -> financePages.SaveableStateProvider("statistics:${if(financeNavigation.sourceStatisticsScope!=null) "home" else "tab"}:$page") { FinanceStatisticsPage(s,statisticsPage,yearPage,statisticsScope,selectedYear,todayDate,statisticsScroll,page.takeUnless {it=="统计"},{setStatisticsRange(it)},{selectedYear=it},{controller.loadStatistics(statisticsScope,true)},{controller.loadYearStatistics(yearScope,true)},{controller.finance.showActivities(it.toActivityScope())},::navigatePage,panels=panels,onLoadPanel={controller.dashboard.loadPanel(it)},onActivities=controller.finance::showActivities,onEntry={openActivityId(ActivityFamily.ENTRY,it)},onChooseLedger={ledgerPicker=true}) }
+                    in statisticsRoutes -> financePages.SaveableStateProvider("statistics:${if(financeNavigation.sourceStatisticsScope!=null) "home" else "tab"}:$page") { FinanceStatisticsPage(s,statisticsPage,yearPage,statisticsScope,selectedYear,todayDate,statisticsScroll,page.takeUnless {it=="统计"},{setStatisticsRange(it)},{selectedYear=it},{controller.loadStatistics(statisticsScope,true)},{controller.loadYearStatistics(yearScope,true)},{controller.finance.showActivities(it.toActivityScope())},::navigatePage,panels=panels,onLoadPanel={controller.dashboard.loadPanel(it)},onActivities=controller.finance::showActivities,onEntry={openActivityId(ActivityFamily.ENTRY,it)},onChooseLedger={ledgerPicker=true},onDeferred={controller.finance.open("待扣款",it)}) }
                     "借入","借出","报销" -> ObligationsPage(s,snapshot,when(page){"借入"->ObligationKind.BORROW;"借出"->ObligationKind.LEND;else->ObligationKind.REIMBURSEMENT},selectedLedger,busy,now,controller.environment::id,dispatch,financeNavigation.id,::selectObject,controller.finance::showActivities,onOpenActivity=::openActivityId)
                     "往来" -> ContactsPage(s,selectedLedger,busy,controller.environment::id,dispatch,controller.finance::showActivities)
                     "周期" -> RecurringPage(s,selectedLedger,financeNavigation.id,::selectObject,busy,now,controller.environment::id,dispatch,::openActivityId,recurring,{controller.recurring.continueDue()})
@@ -209,7 +210,10 @@ import kotlinx.coroutines.delay
                         val surface=if(page=="主页面板") PanelSurface.HOME else PanelSurface.STATISTICS
                         PanelManagementPage(s,surface,busy) {layout->controller.perform(Command.SetPreference(PanelCatalog.preferenceKey(surface),PanelCatalog.encode(surface,layout)))}
                     }
-                    "自动" -> AutoCapturePage(actions.capturePlatform,actions::chooseScreenshot)
+                    "自动" -> AutoCapturePage(actions.capturePlatform, actions::chooseScreenshot,
+                        if (notificationBookingPage != null) ({ navigatePage("通知账单") }) else null)
+                    "待扣款" -> DeferredOrdersPage(s, controller, actions.capturePlatform, financeNavigation.id, financeLedgerIds, todayDate, busy)
+                    "通知账单" -> notificationBookingPage?.invoke(s)
                     "货币" -> SettingsSection {SettingsText("人民币 CNY","账本统一以人民币元显示，金额精确到分。")}
                     "记一笔" -> editor?.let {draft->key(draft.operationId) {EntryForm(s,draft,busy,onChange={controller.changeEditor(draft.operationId,it)},onSave={keep->controller.saveEditor(keep) {if(keep) {controller.clearMessage();entrySavedFor=controller.editor.value?.operationId} else controller.navigate {it.copy(page=it.editorReturnPage)}}},onCapture=actions::chooseScreenshot,onRetryDuplicateCheck=controller::retryCaptureDuplicateCheck,newId=controller.environment::id,onSaveDimension={value,id,done->controller.createEditorDimension(draft.operationId,value,id,done)},onTransfer={amount->confirm=Confirmation("切换到转账？","金额会保留，当前分类、备注及其它未保存字段会清除。") {controller.clearEditor();controller.navigate {it.copy(page=it.editorReturnPage)};startTransfer(amount)}})}}
                     "新增转账" -> TransferEditor(s,null,selectedLedger,transferAmount,now,busy,controller.environment::id,dispatch,::finishBack)
@@ -217,7 +221,7 @@ import kotlinx.coroutines.delay
                     "编辑往来流水" -> s.transfers.find {it.id==financeNavigation.id}?.let {value->s.obligations.find {it.id==value.businessId}?.let {obligation->ObligationMovementEditor(s,obligation,value.businessKind==TransferBusinessKind.OBLIGATION_SETTLEMENT,snapshot?.obligations?.find {it.obligation.id==obligation.id}?.remainingMinor,now,busy,controller.environment::id,dispatch,value,::finishBack)}} ?: EmptyState("这笔往来记录已不存在","请返回查看最新流水")
                     "编辑存钱记录" -> s.transfers.find {it.id==financeNavigation.id}?.let {value->s.savingsMovements.find {it.id==value.businessId}?.let {movement->s.savingsPlans.find {it.id==movement.planId}?.let {plan->SavingsMovementEditor(s,plan,movement.kind,movement,now,busy,controller.environment::id,dispatch,::finishBack)}}} ?: EmptyState("这笔存钱记录已不存在","请返回查看最新流水")
                     "转账详情" -> s.transfers.find {it.id==financeNavigation.id}?.let {value->TransferDetail(s,value,busy,controller.environment::id,dispatch,{controller.finance.open(when(value.businessKind){TransferBusinessKind.MANUAL->"编辑转账";TransferBusinessKind.SAVINGS->"编辑存钱记录";else->"编辑往来流水"},value.id)},{route,id->controller.finance.open(route,id)},::finishBack)} ?: EmptyState("这笔转账已不存在","请返回查看最新流水")
-                    "账单详情" -> s.entries.find {it.id==navigation.selectedEntryId}?.let {entry->EntryDetail(s,entry,busy,onEdit={controller.beginEditor(entry.ledgerId,editId=entry.id)},onRefund={controller.beginEditor(entry.ledgerId,refundParentId=entry.id)},onDelete={confirm=Confirmation("移入回收站？","原支出及当前有效退款会一起移入回收站，可在「我的」的回收站中恢复。") {controller.perform(Command.SoftDelete(entry.id)) {finishBack()}}},onMove={ledger,category,done->controller.perform(Command.MoveEntry(entry.id,ledger,category)) {done()}},onOpenEntry={openActivityId(ActivityFamily.ENTRY,it)})} ?: EmptyState("这笔账单已不存在","请返回查看最新流水")
+                    "账单详情" -> s.entries.find {it.id==navigation.selectedEntryId}?.let {entry->EntryDetail(s,entry,busy,onEdit={controller.beginEditor(entry.ledgerId,editId=entry.id)},onRefund={controller.beginEditor(entry.ledgerId,refundParentId=entry.id)},onDelete={confirm=Confirmation("移入回收站？","原支出及当前有效退款会一起移入回收站，可在「我的」的回收站中恢复。") {controller.perform(Command.SoftDelete(entry.id)) {finishBack()}}},onMove={ledger,category,done->controller.perform(Command.MoveEntry(entry.id,ledger,category)) {done()}},onOpenEntry={openActivityId(ActivityFamily.ENTRY,it)},onOrder={controller.finance.open("待扣款",it)})} ?: EmptyState("这笔账单已不存在","请返回查看最新流水")
                     "账本管理" -> LedgerManagement(s,controller,onConfirm={confirm=it})
                     "分类管理" -> CategoryManagement(s,selectedLedger,controller,onConfirm={confirm=it},onActivity=controller.finance::showActivities)
                     "回收站" -> FinanceRecyclePage(s,activities,busy,controller.environment::id,dispatch,command,{controller.finance.loadActivities(ActivityScope(deleted=true),append=true)},{controller.finance.loadActivities(ActivityScope(deleted=true),force=true)},{confirm=it})

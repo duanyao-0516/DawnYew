@@ -14,7 +14,7 @@ interface SnapshotReader {
     val counts:Map<String,Long>
     suspend fun visit(type:String,onBatch:suspend (LedgerEntityBatch)->Unit)
 }
-internal val entityTables=linkedMapOf("ledgers" to "ledgers","categories" to "categories","entries" to "entries","deletionGroups" to "deletion_groups","budgets" to "budgets","sourceIdentities" to "source_identities","importBatches" to "import_batches","importMembers" to "import_members","preferences" to "preferences")+financialTables
+internal val entityTables=linkedMapOf("ledgers" to "ledgers","categories" to "categories","entries" to "entries","deletionGroups" to "deletion_groups","budgets" to "budgets","sourceIdentities" to "source_identities","importBatches" to "import_batches","importMembers" to "import_members","preferences" to "preferences")+financialTables+mapOf("notificationCandidates" to "notification_candidates", "deferredOrders" to "deferred_orders", "deferredLinks" to "deferred_links")
 internal val streamJson=Json { encodeDefaults=true;explicitNulls=true }
 
 /** One isolated candidate transaction. FK deferral allows arbitrary input entity and row ordering. */
@@ -37,6 +37,12 @@ suspend fun writeCandidate(database:DawnYewDatabase,datasetId:String,block:suspe
                 batch.sourceIdentities.chunked(128).forEach { dao.insertSourceIdentityRows(it.map { v->SourceIdentityRow(v.id,v.entryId,v.provider,v.scope,v.eventKind,v.externalId,position("sourceIdentities"),streamJson.encodeToString(v)) }) }
                 batch.importBatches.chunked(128).forEach { dao.insertImportBatchRows(it.map { v->ImportBatchRow(v.id,v.submissionId,position("importBatches"),streamJson.encodeToString(v)) }) }
                 batch.importMembers.chunked(128).forEach { dao.insertImportMemberRows(it.map { v->ImportMemberRow(v.batchId,v.entryId,v.entryId.takeIf { v.state=="PRESENT" },v.state,position("importMembers"),streamJson.encodeToString(v)) }) }
+                batch.deferredOrders.chunked(128).forEach { chunk -> dao.insertDeferredOrders(chunk.map { it.toRow(position("deferredOrders")) }) }
+                batch.deferredLinks.chunked(128).forEach { chunk -> dao.insertDeferredLinks(chunk.map { it.toRow(position("deferredLinks")) }) }
+                batch.notificationCandidates.chunked(128).forEach { chunk ->
+                    dao.insertNotificationRows(chunk.map { it.toNotificationRow(position("notificationCandidates")) })
+                    notificationReferenceClaims(chunk).forEach { dao.stageNotificationClaim(it.scopeKey, it.candidateId) }
+                }
                 batch.preferences.chunked(128).forEach { dao.insertPreferenceRows(it.map { v->PreferenceRow(v.key,position("preferences"),streamJson.encodeToString(v)) }) }
                 batch.accounts.chunked(128).forEach { dao.insertAccounts(it.map {v->accountsRow(v,position("accounts"))}) }
                 batch.entryDetails.chunked(128).forEach { dao.insertEntryDetails(it.map {v->entryDetailsRow(v,position("entryDetails"))}) }
@@ -64,6 +70,16 @@ suspend fun writeCandidate(database:DawnYewDatabase,datasetId:String,block:suspe
 internal suspend fun validateCandidateRelations(connection:Transactor) {
     suspend fun rejectRows(sql:String,message:String) { connection.usePrepared(sql) { if(it.step()) invalid(message) } }
     validateFinancialCandidateRelations(connection)
+    rejectRows("""SELECT 1 FROM deferred_links l JOIN deferred_orders o ON o.id=l.orderId JOIN entries e ON e.id=l.entryId
+        LEFT JOIN entry_details d ON d.entryId=e.id
+        WHERE d.recorded=0 OR e.kind!='EXPENSE' OR e.ledgerId!=o.ledgerId OR substr(e.occurrence,1,10)<json_extract(o.payload,'$.orderedOn')
+        OR (e.deletionGroupId IS NULL AND substr(e.occurrence,1,10)>json_extract(o.payload,'$.cancelledOn')) LIMIT 1""",
+        "待扣订单与实际扣款归属或日期冲突")
+    rejectRows("""SELECT 1 FROM deferred_links l JOIN entries e ON e.id=l.entryId WHERE e.deletionGroupId IS NULL
+        GROUP BY l.orderId HAVING SUM(json_extract(l.payload,'$.finish'))>1
+        OR MAX(CASE WHEN json_extract(l.payload,'$.finish') THEN e.occurrence END)<MAX(e.occurrence) LIMIT 1""",
+        "订单尾款日期或笔数冲突")
+    rejectRows("SELECT 1 FROM notification_candidates c, json_each(c.payload, '$.separateFrom') s WHERE NOT EXISTS(SELECT 1 FROM notification_candidates other WHERE other.id=s.value) LIMIT 1", "通知分笔标记引用了缺失的来源")
     rejectRows("PRAGMA foreign_key_check","候选数据存在悬空引用")
     rejectRows("SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM ledgers WHERE archived=0)","至少保留一个可用账本")
     rejectRows("SELECT 1 FROM entries r JOIN entries p ON p.id=r.parentExpenseId WHERE r.kind='REFUND' AND (p.kind!='EXPENSE' OR (r.deletionGroupId IS NULL AND (p.deletionGroupId IS NOT NULL OR r.ledgerId!=p.ledgerId OR r.categoryId!=p.categoryId OR r.occurrence<p.occurrence))) LIMIT 1","退款归属或时间无效")
@@ -102,6 +118,9 @@ suspend fun <T> DawnYewDatabase.exportSnapshot(block:suspend SnapshotReader.()->
                     "sourceIdentities"->LedgerEntityBatch(sourceIdentities=payloads.map { streamJson.decodeFromString<SourceIdentity>(it) })
                     "importBatches"->LedgerEntityBatch(importBatches=payloads.map { streamJson.decodeFromString<ImportBatch>(it) })
                     "importMembers"->LedgerEntityBatch(importMembers=payloads.map { streamJson.decodeFromString<ImportMember>(it) })
+                    "deferredOrders"->LedgerEntityBatch(deferredOrders=payloads.map { streamJson.decodeFromString<DeferredOrder>(it) })
+                    "deferredLinks"->LedgerEntityBatch(deferredLinks=payloads.map { streamJson.decodeFromString<DeferredPaymentLink>(it) })
+                    "notificationCandidates"->LedgerEntityBatch(notificationCandidates=payloads.map { streamJson.decodeFromString<NotificationCandidate>(it) })
                     "preferences"->LedgerEntityBatch(preferences=payloads.map { streamJson.decodeFromString<UserPreference>(it) })
                     "accounts"->LedgerEntityBatch(accounts=payloads.map {streamJson.decodeFromString<Account>(it)})
                     "entryDetails"->LedgerEntityBatch(entryDetails=payloads.map {streamJson.decodeFromString<EntryDetails>(it)})
@@ -128,5 +147,5 @@ suspend fun <T> DawnYewDatabase.exportSnapshot(block:suspend SnapshotReader.()->
 
 internal fun entityKeyColumns(type:String):List<String> = when(type) {
     "budgets"->listOf("ledgerId","yearMonth");"importMembers"->listOf("batchId","entryId");"preferences"->listOf("key")
-    "entryDetails"->listOf("entryId");"entryTags"->listOf("entryId","tagId");else->listOf("id")
+    "deferredLinks", "entryDetails"->listOf("entryId");"entryTags"->listOf("entryId","tagId");else->listOf("id")
 }

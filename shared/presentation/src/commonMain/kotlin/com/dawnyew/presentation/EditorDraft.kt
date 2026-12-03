@@ -8,6 +8,7 @@ sealed interface EditorChange {
     data class Note(val value: String) : EditorChange
     data class Date(val value: String) : EditorChange
     data class Time(val value: String) : EditorChange
+    data class CaptureTime(val value: CaptureTimeCandidate) : EditorChange
     data class Kind(val value: EntryKind) : EditorChange
     data class Ledger(val value: String?) : EditorChange
     data class Category(val value: String) : EditorChange
@@ -20,13 +21,14 @@ sealed interface EditorChange {
     data class Project(val value: String?) : EditorChange
     data class Merchant(val value: String?) : EditorChange
     data class Tags(val value: Set<String>) : EditorChange
+    data class DeferredOrder(val orderId: String?, val finish: Boolean = false) : EditorChange
 }
 
 /** Process-memory only. Never serialize this object into saved-state bundles or files. */
 data class EditorDraft(
     val operationId: String,
     val ledgerId: String?,
-    val kind: EntryKind,
+    val kind: EntryKind?,
     val amount: String,
     val categoryId: String?,
     val date: String,
@@ -49,22 +51,48 @@ data class EditorDraft(
     val projectId: String? = null,
     val merchantId: String? = null,
     val tagIds: Set<String> = emptySet(),
+    val duplicateReviewVersion: Long? = null,
+    val captureDatasetId: String? = null,
+    val captureTimeReference: String? = null,
+    val selectedCaptureTime: CaptureTimeCandidate? = null,
+    val deferredOrderId: String? = null,
+    val deferredFinish: Boolean = false,
+    val deferredOrderReviewed: Boolean = false,
+    val deferredDatasetId: String? = null,
+    val deferredReviewVersion: Long? = null,
 ) {
     val needsDiscardConfirmation get() = dirty || capture != null
+    val occurrence: String get() = date + "T" + if (capture == null && time.length == 5) "$time:00" else time
+    val hasValidOccurrence: Boolean get() = isValidOccurrence(occurrence)
+    val futureCaptureTime: Boolean get() = captureTimeReference?.let { hasValidOccurrence && occurrence > it } == true
+    val canConfirmOccurrence: Boolean get() = hasValidOccurrence && !futureCaptureTime
+    fun timeCompletion(item: CaptureTimeCandidate) = captureTimeReference?.let(item::complete)
+    val selectedTimeCompletion get() = selectedCaptureTime?.let(::timeCompletion)
+    val generatedTimeRanges get() = selectedTimeCompletion?.generatedRangesFor(occurrence).orEmpty()
+    val visibleCaptureWarnings: List<String> get() {
+        val source = capture ?: return emptyList()
+        val reviewedTime = hasValidOccurrence && (selectedCaptureTime != null || occurrence != source.occurrence)
+        return if (reviewedTime) source.warnings - source.timeWarnings.toSet() else source.warnings
+    }
 
     fun command(): Command {
         if (duplicateCheckPending) invalid("正在核对本机疑似重复记录，请稍后")
         duplicateCheckError?.let {invalid(it)}
+        val selectedKind = kind ?: invalid("请选择这笔账单是收入还是支出")
         if (capture?.duplicateWarning == true && !duplicateAcknowledged) invalid("请核对疑似重复记录，并确认仍要保留本次账单")
+        if (futureCaptureTime) invalid("交易时间晚于本次核对时刻，请修改日期或时间")
         if (capture != null && !confirmed) invalid("请确认识别出的金额、日期、类型和分类")
         val minor = AmountCalculator.evaluate(amount)
-        val occurrence = date + "T" + if (time.length == 5) "$time:00" else time
         validateOccurrence(occurrence)
         val details = EntryDetails(editId.orEmpty(), accountId, recorded, if (kind == EntryKind.REFUND) false else excludedFromBudget, reconciled, projectId, merchantId)
-        return if (refundParentId != null) Command.AddRefund(refundParentId, minor, occurrence, note, details, tagIds.sorted())
-        else Command.SaveEntry(editId, ledgerId ?: invalid("请选择记入的实际账本"), kind, minor,
+        val entry = if (refundParentId != null) Command.AddRefund(refundParentId, minor, occurrence, note, details, tagIds.sorted())
+        else Command.SaveEntry(editId, ledgerId ?: invalid("请选择记入的实际账本"), selectedKind, minor,
             categoryId ?: invalid("请选择分类"), occurrence, note, expectedRevision,
-            if (capture != null) OriginKind.OCR else OriginKind.MANUAL, capture?.fingerprint, capture?.engineVersion, details, tagIds.sorted())
+            if (capture != null) OriginKind.OCR else OriginKind.MANUAL, capture?.fingerprint, capture?.engineVersion, details, tagIds.sorted(), duplicateReviewVersion.takeIf { duplicateAcknowledged }, captureDatasetId)
+        val orderId = deferredOrderId ?: return entry
+        if (!deferredOrderReviewed || selectedKind != EntryKind.EXPENSE || editId != null || !recorded)
+            invalid("请为已发生的新支出选择待扣订单")
+        return Command.WithDeferredSettlement(deferredDatasetId ?: invalid("请重新选择待扣订单"), orderId, entry, deferredFinish)
     }
 
     /** A continuation is a new manual operation, retaining only still-valid selections. */
@@ -90,25 +118,39 @@ data class EditorDraft(
             val ledger = existing?.ledgerId ?: parent?.ledgerId ?: defaultLedgerId?.takeIf { id -> state.ledgers.any { it.id == id && !it.archived } }
             val kind = existing?.kind ?: when {
                 parent != null -> EntryKind.REFUND
-                capture?.direction == Direction.INCOME -> EntryKind.INCOME
-                else -> EntryKind.EXPENSE
+                capture == null -> EntryKind.EXPENSE
+                capture.direction == Direction.INCOME -> EntryKind.INCOME
+                capture.direction == Direction.EXPENSE -> EntryKind.EXPENSE
+                else -> null
             }
-            val categoryDirection = if (kind == EntryKind.INCOME) Direction.INCOME else Direction.EXPENSE
-            val occurrence = existing?.occurrence ?: capture?.occurrence?.takeIf { it.isNotBlank() } ?: now
-            val category = existing?.categoryId ?: parent?.categoryId ?: state.categories.filter { it.ledgerId == ledger && it.enabled && it.direction == categoryDirection }.minWithOrNull(compareBy<Category> { it.sortOrder }.thenBy { it.id })?.id
+            val categoryDirection = kind.categoryDirection
+            val occurrence = existing?.occurrence ?: capture?.occurrence ?: now
+            val category = existing?.categoryId ?: parent?.categoryId ?: if (capture != null) {
+                selectCaptureCategory(state.categories, ledger, categoryDirection, capture.categoryHint)?.id
+            } else {
+                state.categories.filter { it.ledgerId == ledger && it.enabled && it.direction == categoryDirection }
+                    .minWithOrNull(compareBy<Category> { it.sortOrder }.thenBy { it.id })?.id
+            }
             val details = (existing ?: parent)?.let { entry -> state.entryDetails.find { it.entryId == entry.id } }
             val defaultAccount = state.preferences.find { it.key == "defaultAccountId" }?.value?.takeIf { state.writableAccount(it, ledger) }
             return EditorDraft(operationId, ledger, kind, existing?.let { Money.format(it.amountMinor) } ?: capture?.amount.orEmpty(),
-                category, occurrence.take(10), occurrence.substringAfter('T'), existing?.note ?: capture?.note.orEmpty(),
-                existing?.id, existing?.revision, parent?.id, capture, confirmed = capture == null,
+                category, occurrence.substringBefore('T'), occurrence.substringAfter('T', ""), existing?.note ?: capture?.note.orEmpty(),
+                existing?.id, existing?.revision, parent?.id, capture, confirmed = capture == null, captureDatasetId = state.datasetId.takeIf { capture != null },
                 accountId = if (existing != null) details?.accountId else details?.accountId?.takeIf { state.writableAccount(it, ledger) } ?: defaultAccount,
                 recorded = if (existing != null) details?.recorded ?: true else true,
                 excludedFromBudget = if (kind == EntryKind.REFUND) false else details?.excludedFromBudget ?: false,
                 reconciled = if (existing != null) details?.reconciled ?: false else false,
                 projectId = details?.projectId, merchantId = details?.merchantId,
-                tagIds = state.entryTags.filter { it.entryId == (existing ?: parent)?.id }.map { it.tagId }.toSet())
+                tagIds = state.entryTags.filter { it.entryId == (existing ?: parent)?.id }.map { it.tagId }.toSet(),
+                captureTimeReference = now.takeIf { capture != null })
         }
     }
+}
+
+val EntryKind?.categoryDirection: Direction? get() = when (this) {
+    EntryKind.INCOME -> Direction.INCOME
+    EntryKind.EXPENSE, EntryKind.REFUND -> Direction.EXPENSE
+    null -> null
 }
 
 internal fun LedgerState.writableAccount(id: String, ledgerId: String?): Boolean =

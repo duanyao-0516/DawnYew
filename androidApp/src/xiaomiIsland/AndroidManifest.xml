@@ -1,0 +1,10 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <queries>
+        <provider android:authorities="miui.statusbar.notification.public" />
+    </queries>
+    <application>
+        <meta-data android:name="com.xiaomi.xms.APP_ID" android:value="@string/xiaomi_island_app_id" />
+        <meta-data android:name="com.xiaomi.xms.BUILD_TYPE_DEBUG" android:value="${xiaomiIslandDebug}" />
+        <meta-data android:name="com.dawnyew.app.XIAOMI_REVIEW_BUSINESS" android:value="@string/xiaomi_island_review_business" />
+    </application>
+</manifest>

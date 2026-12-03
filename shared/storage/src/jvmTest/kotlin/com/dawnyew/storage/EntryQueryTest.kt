@@ -86,11 +86,11 @@ class EntryQueryTest {
         fixture(4) { repo,s ->
             val e=s.entries.first();val fingerprint=Sha256.hex("image".encodeToByteArray())
             repo.replace(s.copy(entries=s.entries.map { if(it.id==e.id) it.copy(captureFingerprint=fingerprint,originKind=OriginKind.OCR) else it }))
-            assertEquals(CaptureDuplicateSummary(true,true,false),repo.findCaptureDuplicates(fingerprint,100,"2026-10-17"))
+            assertEquals(CaptureDuplicateSummary(true,true,false,s.contentVersion),repo.findCaptureDuplicates(fingerprint,100,"2026-10-17"))
             repo.execute(Command.SoftDelete(e.id),env.id())
-            assertEquals(CaptureDuplicateSummary(true,true,true),repo.findCaptureDuplicates(fingerprint,100,"2026-10-17"))
+            assertEquals(CaptureDuplicateSummary(true,true,true,s.contentVersion+1),repo.findCaptureDuplicates(fingerprint,100,"2026-10-17"))
             assertEquals(CaptureDuplicateSummary(false,false,false),repo.findCaptureDuplicates(null,null,null))
-            assertEquals(CaptureDuplicateSummary(false,false,false),repo.findCaptureDuplicates(null,999,"2026-10-17"))
+            assertEquals(CaptureDuplicateSummary(false,false,false,s.contentVersion+1),repo.findCaptureDuplicates(null,999,"2026-10-17"))
         }
     }
     @Test fun sqlRefundOnlyPeriodIncludesCategoryAndLedgerBreakdown()=runBlocking {
