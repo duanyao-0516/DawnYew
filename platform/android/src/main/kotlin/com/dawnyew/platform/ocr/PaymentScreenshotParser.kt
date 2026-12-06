@@ -38,11 +38,12 @@ data class PaymentCaptureCandidate(
     val deferred: DeferredOrderEvidence? = null,
     val product: String? = null,
     val settlementState: ReceiptSettlementState = ReceiptSettlementState.UNKNOWN,
+    val preferredTime: CaptureTimeCandidate? = null,
 )
 
 /** Extracts evidence for human review. A visible number does not establish a settled payment. */
 object PaymentScreenshotParser {
-    const val VERSION = "payment-screenshot-10"
+    const val VERSION = "payment-screenshot-12"
     private const val MIN_FIELD_CONFIDENCE = 0.85f
     private const val AMOUNT_PREFIX = "(?:[+\\-−]\\s*[￥¥]?\\s*|[￥¥]\\s*[+\\-−]?\\s*)?"
     private val amount = Regex("(?<![0-9A-Za-z.,+\\-−￥¥$€£])${AMOUNT_PREFIX}((?:[1-9]\\d{0,2}(?:,\\d{3})+|0|[1-9]\\d*)\\.\\d{2})(?![0-9A-Za-z.,]|\\s*[%％])")
@@ -66,9 +67,14 @@ object PaymentScreenshotParser {
         val retail = RetailPaymentEvidence.read(receiptBlocks, money)
         val readings = receiptBlocks.flatMap(::readAmounts)
         val headlines = readings.filter { it.block !in money.excludedBlocks && isHeadline(it) }
-        val foreign = receiptBlocks.any { foreignCurrency.containsMatchIn(normalize(it.text)) }
+        val foreign = receiptBlocks.any { block ->
+            val value = normalize(block.text)
+            foreignCurrency.containsMatchIn(value) && (trusted(block) || !symbolNoise.matches(value)) &&
+                !isRouteControlGlyph(block, value, receiptBlocks, money)
+        }
         val uncertain = settlement.blocksBooking
-        val structured = order != null || retail != null
+        val commercialSummary = money.source == ReceiptAmountEvidence.Source.TRIP_FARE || money.source == ReceiptAmountEvidence.Source.DELIVERY_TOTAL
+        val structured = order != null || retail != null || commercialSummary
         val requiresSettlement = money.orderSummary || money.source == ReceiptAmountEvidence.Source.PAYMENT_SUMMARY
         val selected = when {
             foreign || uncertain || requiresSettlement && !settlement.settled -> null
@@ -90,16 +96,23 @@ object PaymentScreenshotParser {
                 if (money.source == null) headlines.filter { it.minor == value }.mapNotNullTo(this) { it.sign }
             }.singleOrNull()
         }
-        val dates = parseDates(receiptBlocks, uncertain, money.source == ReceiptAmountEvidence.Source.ORDER_TENDER &&
-            settlement.settled && selected != null)
+        val orderTimeEligible = money.source == ReceiptAmountEvidence.Source.DELIVERY_TOTAL ||
+            money.source == ReceiptAmountEvidence.Source.ORDER_TENDER && settlement.settled
+        val dates = parseDates(receiptBlocks, uncertain, orderTimeEligible && !uncertain && selected != null)
         val candidates = (listOfNotNull(dates?.let { CaptureTimeCandidate(it.day, it.time,
             it.source) }) +
             ReceiptTimeEvidence.collect(blocks.filterNot { it in promotions }, gallery)).distinctBy { it.value }
+        val preferredTime = candidates.filterNot { it.source == CaptureTimeSource.GALLERY }.singleOrNull()?.takeIf { candidate ->
+            dates != null && dates.highConfidence && candidate.date == dates.day && candidate.time != null &&
+                candidate.time == dates.time && candidate.source == dates.source
+        }
         val timeWarnings = buildList {
-            if (candidates.size > 1) add("画面中有多个时间，请对照账单核对交易时间。")
+            if (candidates.size > 1 && preferredTime == null) add("画面中有多个时间，请对照账单核对交易时间。")
+            if (candidates.size == 1 && dates?.time != null && preferredTime == null)
+                add("时间字段识读不够清晰，请对照账单选择或修改。")
             if (dates == null) add("未确定交易日期，请核对日期。")
             else {
-                if (dates.source == CaptureTimeSource.ORDER) add("已完成订单只显示下单时间，请对照支付凭证核对实际交易时间。")
+                if (dates.source == CaptureTimeSource.ORDER) add("订单只显示下单时间，可对照支付凭证调整。")
                 if (dates.source == CaptureTimeSource.CREATION) add("该笔账单显示已完成，已取账单创建时间，请对照原图核对。")
                 if (dates.restored) add("交易时间缺少分隔符，已按年月日和时分秒补全，请对照原图核对。")
                 if (dates.reread) add("已重新识读日期行，请对照原图核对。")
@@ -114,12 +127,22 @@ object PaymentScreenshotParser {
                 selected == null -> add("未确定唯一的本次交易金额，请核对原图后填写。")
                 cashierReceipt -> add("小票显示商家实收，请选择这笔账对你是支出还是收入。")
                 direction == null -> add("收支方向不明确，请对照原图选择。")
+                money.source == ReceiptAmountEvidence.Source.TRIP_FARE && settlement.state != ReceiptSettlementState.PAID -> add("已识别行程车费，请核对是否已实际扣款。")
+                money.source == ReceiptAmountEvidence.Source.DELIVERY_TOTAL && settlement.state != ReceiptSettlementState.PAID -> add("已识别订单合计，请核对是否已实际付款。")
                 !settlement.settled -> add("未读到明确的结算状态，请核对是否已发生收支。")
             }
             addAll(timeWarnings)
         }
         val hasBillEvidence = dates != null || money.minor != null && (!requiresSettlement || settlement.settled) ||
             !requiresSettlement && hasBillAmount(receiptBlocks, headlines)
+        val details = if (selected != null && direction == Direction.EXPENSE) when (money.source) {
+            ReceiptAmountEvidence.Source.TRIP_FARE -> ReceiptDescriptions.trip(receiptBlocks)
+            ReceiptAmountEvidence.Source.DELIVERY_TOTAL -> ReceiptDescriptions.delivery(receiptBlocks, money.summary)
+            else -> ReceiptDescription(items = listOfNotNull(ReceiptProductEvidence.read(receiptBlocks, retail, order)))
+        } else ReceiptDescription()
+        val merchant = if (retail != null) retail.merchant else details.merchant ?: parseMerchant(receiptBlocks)
+            ?: order?.merchant?.text?.trim() ?: selected?.takeIf { direction == Direction.EXPENSE }
+                ?.let { ReceiptDescriptions.paymentMerchant(receiptBlocks, it) }
         return PaymentCaptureCandidate(
             disposition = if (selected != null && direction != null) CaptureDisposition.REVIEW else CaptureDisposition.AMBIGUOUS,
             amountMinor = selected,
@@ -128,16 +151,16 @@ object PaymentScreenshotParser {
                 structured -> emptyList()
                 else -> readings.map { it.minor }.distinct()
             },
-            merchant = if (retail != null) retail.merchant else parseMerchant(receiptBlocks) ?: order?.merchant?.text?.trim(),
-            product = if (selected != null && direction == Direction.EXPENSE)
-                ReceiptProductEvidence.read(receiptBlocks, retail, order) else null,
-            localDate = dates?.day, localTime = dates?.time, timeCandidates = candidates,
+            merchant = merchant, product = details.product,
+            localDate = dates?.day, localTime = dates?.time, timeCandidates = candidates, preferredTime = preferredTime,
             messages = messages, direction = direction,
             settlementState = settlement.state,
             autoBookEligible = !structured && settlement.settled && direction != null && messages.isEmpty() &&
                 corroboratedReceipt(blocks, readings, selected, direction),
             hasBillEvidence = hasBillEvidence,
             categoryHint = when {
+                money.source == ReceiptAmountEvidence.Source.TRIP_FARE && direction == Direction.EXPENSE -> CaptureCategoryHint.TRANSPORT
+                direction == Direction.EXPENSE && ReceiptCategoryEvidence.isSnackPurchase(merchant, details.items) -> CaptureCategoryHint.SNACKS
                 retail != null -> CaptureCategoryHint.SHOPPING.takeIf { direction == Direction.EXPENSE && retail.hasShoppingDetails(receiptBlocks) }
                 hasBillEvidence -> ReceiptCategoryEvidence.suggest(receiptBlocks, order?.dining == true)
                 else -> null
@@ -196,7 +219,35 @@ object PaymentScreenshotParser {
     private val quickReceivedFields = setOf("实收", "实收金额", "到账金额", "收款金额", "入账金额")
     private val neutralReceiptText = Regex("微信支付|支付宝|财付通|账单详情|交易详情|支付详情|订单详情|返回|完成|关闭|[0-2]?\\d:[0-5]\\d|\\d{1,3}%|(?:商户全称|商户名称|收款方|商品说明)[:：]\\s*[^0-9]{1,80}|(?:交易单号|商户单号|订单号)[:：]\\s*[A-Za-z0-9-]{4,80}")
     private val foreignCurrency = Regex("[\\p{Sc}&&[^￥¥]]|(?<![A-Za-z])(?:USD|JPY|EUR|GBP|HKD|TWD|AUD|CAD|CHF|KRW|SGD|MOP|THB|RUB|INR|MYR)(?![A-Za-z])|美元|美金|日元|日圆|日币|港[元币]|台币|欧元|英镑|韩元|新加坡元|澳元|加元", RegexOption.IGNORE_CASE)
+    // A low-confidence cluster of operators may be an illustration.
+    private val symbolNoise = Regex("""(?=(?:.*[+×÷xX=]){2})[\p{Sc}\p{Sm}xX\s]+""")
+    private val singleCurrencyGlyph = Regex("""\p{Sc}""")
+    private val routeClock = Regex("""[⚫●•]?\s*(?:[01]?\d|2[0-3])[:：][0-5]\d""")
+    private val currencyField = Regex("""币[种别]|汇率|小计|金额|价[格钱]|起步价|运价|车费|费用|总计|合计|实付|应付|里程费|时长费""")
+    private val priceCell = Regex("""[+−-]?\s*(?:人民币|[¥￥])?\s*\d[\d,.]*\s*元?""")
     private val conflictingText = Regex("退款|退还|撤销|关闭交易|转账|优惠|原价|手续费|服务费|汇率|待付|待收|未付|待处理|失败|取消|外币|演示|模拟|示例|测试")
+
+    private fun isRouteControlGlyph(
+        glyph: OcrTextBlock, text: String, blocks: List<OcrTextBlock>, money: ReceiptAmountEvidence,
+    ): Boolean {
+        if (money.source != ReceiptAmountEvidence.Source.TRIP_FARE || glyph.confidence !in 0f..0.5f ||
+            !singleCurrencyGlyph.matches(text) || glyph.polygon.size != 4) return false
+        val header = blocks.singleOrNull(ReceiptAmountEvidence::isTripHeading) ?: return false
+        val fareTop = money.summary.flatMap { it.polygon }.minOfOrNull { it.y } ?: return false
+        val headerBottom = header.polygon.maxOfOrNull { it.y } ?: return false
+        if (glyph.polygon.any { it.y !in headerBottom..fareTop }) return false
+        val onLeft = blocks.filter { it.confidence in .85f..1f && sameRow(it, glyph) }
+        val clock = onLeft.singleOrNull { routeClock.matches(it.text.trim()) } ?: return false
+        if (onLeft.none { sameRow(clock, it) && it.text.count(Char::isLetter) >= 2 }) return false
+        val top = glyph.polygon.minOf { it.y }
+        val bottom = glyph.polygon.maxOf { it.y }
+        return blocks.none { other ->
+            val value = normalize(other.text)
+            other.polygon.size == 4 && (currencyField.containsMatchIn(value) || priceCell.matches(value)) &&
+                (other.polygon.minOf { it.y } < bottom && other.polygon.maxOf { it.y } > top ||
+                    nearbyBelow(glyph, other) || nearbyBelow(other, glyph))
+        }
+    }
 
     /** Returns the field label left of a complete yuan-denominated amount (empty for a split row). */
     private fun yuanField(reading: AmountReading): String? {
@@ -295,7 +346,7 @@ object PaymentScreenshotParser {
     private val creationMetadataLabel = Regex("$OTHER_DATE_FIELD\\s*[:：]?\\s*$")
     private val productLabel = Regex("^商品(?:说明)?(?:[：:\\s]+|$)")
     private data class TransactionTime(val day: String, val time: String?, val restored: Boolean = false,
-        val source: CaptureTimeSource = CaptureTimeSource.TRANSACTION, val reread: Boolean = false)
+        val source: CaptureTimeSource = CaptureTimeSource.TRANSACTION, val reread: Boolean = false, val highConfidence: Boolean = false)
     private val joinedIsoTime = Regex("(20\\d{2}-\\d{2}-\\d{2})(\\d{2}:\\d{2}:\\d{2})")
     private val joinedChineseTime = Regex("(20\\d{2})年(\\d{2})月?(\\d{2})(\\d{2}:\\d{2}:\\d{2})")
     private val dateStart = Regex("20\\d{2}[年./-]\\d")
@@ -365,10 +416,11 @@ object PaymentScreenshotParser {
             }.getOrNull()
             if (reading == null) return@mapNotNull null
             resolvedLabels += label
-            reading.copy(source = source, reread = block.reread)
+            reading.copy(source = source, reread = block.reread, highConfidence = label.confidence >= .93f && block.confidence >= .93f)
         }
         if (!resolvedLabels.containsAll(declaredLabels)) return null
-        val resolved = values.distinct().singleOrNull() ?: return null
+        val confident = values.all { it.highConfidence }
+        val resolved = values.map { it.copy(highConfidence = confident) }.distinct().singleOrNull() ?: return null
         if (resolved.restored || resolved.source != CaptureTimeSource.TRANSACTION || resolved.reread) {
             val possibleDates = blocks.sumOf { block ->
                 val text = normalize(block.text)

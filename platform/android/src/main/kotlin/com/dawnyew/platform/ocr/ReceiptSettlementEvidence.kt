@@ -31,6 +31,8 @@ internal object ReceiptSettlementEvidence {
     private val actualReceived = Regex("""实收(?:款|金额)?|实际(?:收款|到账)(?:金额)?|到账金额|入账金额|本次到账(?:金额)?""")
     private val incomeType = setOf("收益发放", "收益入账", "利息入账", "利息收入", "利息结息入账", "分红入账")
     private val transactionType = Regex("""交易类型|业务类型|交易种类""")
+    private val consumptionType = Regex("""交易(?:类别|类型|种类)""")
+    internal val recordedConsumption = Regex("""${consumptionType.pattern}[:：]?(?:消费|刷卡消费|消费支出)""")
     private val descriptionField = Regex("""商品说明|交易说明|交易摘要|业务摘要""")
     private val issuedEarnings = Regex("""(?:(?:[\p{L}\d·]{1,32}[-－·])?20\d{2}[-./年]\d{1,2}[-./月]\d{1,2}日?[-－·])?(?:收益发放|收益入账|利息入账|利息收入|分红入账)""")
     private val projected = Regex("""待发放|未发放|未到账|待到账|预计|预估|预期|试算|模拟|最高|教程|规则|广告""")
@@ -52,7 +54,7 @@ internal object ReceiptSettlementEvidence {
     private val plannedDebit = Regex("""(?:预计|待)(?:自动)?扣款(?:金额|日期|时间)[:：]?(?:(?:人民币|[￥¥])?\d[\d.年月日时分秒:/-]*元?)?""")
     private val optionalAmount = Regex("""[:：]?$MONEY$""")
     private val destructiveState = setOf(ReceiptSettlementState.REFUND_OR_PARTIAL, ReceiptSettlementState.CANCELLED_OR_UNCLEAR)
-    private val fields = listOf(stateField, methodField, actualPaid, actualReceived, reference, time, orderTotal)
+    private val fields = listOf(stateField, methodField, actualPaid, actualReceived, reference, time, orderTotal, consumptionType)
     private val spaces = Regex("""\s+""")
 
     fun isStrictCompletion(text: String, direction: Direction): Boolean = text.trim() in
@@ -133,6 +135,7 @@ internal object ReceiptSettlementEvidence {
         val descriptions = rows.filter { contextField.matches(it.compact().trimEnd(':', '：')) }
         val financialRows = rows.filterNot { row -> descriptions.any { PaymentScreenshotParser.sameRow(it, row) } }
         val states = mutableSetOf<ReceiptSettlementState>()
+        var consumerDebit = false
         var paidRecord = false
         var receivedRecord = false
         var recordedMethod = false
@@ -176,6 +179,7 @@ internal object ReceiptSettlementEvidence {
                             if (method != withoutMoney) methodWithAmount = true
                         }
                     }
+                    consumptionType -> if (clear && values.size == 1 && recordedConsumption.matches(match.value + value)) consumerDebit = true
                     actualPaid -> if (clear && financialValue.containsMatchIn(value)) paidRecord = true
                     actualReceived -> if (clear && financialValue.containsMatchIn(value)) receivedRecord = true
                     orderTotal -> if (clear && financialValue.containsMatchIn(value)) hasTotal = true
@@ -193,6 +197,8 @@ internal object ReceiptSettlementEvidence {
         if (creditInstrument && !(debitCompleted && debitTimestamp && paidRecord)) states.add(ReceiptSettlementState.PENDING)
         if (states.none { ReceiptSettlement(it).blocksBooking }) {
             if (states.isNotEmpty() && describesIssuedIncome(rows, financialRows)) states.add(ReceiptSettlementState.RECEIVED)
+            // A printed consumption type establishes a debit on a dated or referenced transaction record.
+            if (consumerDebit && transactionReference) states.add(ReceiptSettlementState.PAID)
             if (transactionReference || neutralComplete || orderReference && recordedMethod) {
                 if (paidRecord) states.add(ReceiptSettlementState.PAID)
                 if (receivedRecord) states.add(ReceiptSettlementState.RECEIVED)

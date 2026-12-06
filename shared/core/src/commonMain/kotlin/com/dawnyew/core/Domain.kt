@@ -64,7 +64,7 @@ class DomainEngine(private val env: DomainEnvironment) {
         return LedgerState(env.id(), ledgers = listOf(ledger), categories = defaultCategories(ledger.id))
     }
     private fun defaultCategories(id: String): List<Category> =
-        listOf("餐饮", "购物", "交通", "居住", "娱乐", "医疗", "教育", "其他支出").mapIndexed { i, n -> Category(env.id(), id, Direction.EXPENSE, n, sortOrder = i) } +
+        listOf("餐饮", "零食", "购物", "交通", "居住", "娱乐", "医疗", "教育", "其他支出").mapIndexed { i, n -> Category(env.id(), id, Direction.EXPENSE, n, sortOrder = i) } +
         listOf("工资", "奖金", "其他收入").mapIndexed { i, n -> Category(env.id(), id, Direction.INCOME, n, sortOrder = i) }
     private fun name(raw: String, limit: Int): String {
         val value = env.normalize(raw.trim())

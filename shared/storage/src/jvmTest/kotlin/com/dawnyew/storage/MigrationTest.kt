@@ -43,6 +43,7 @@ class MigrationTest {
             schema.getValue("setupQueries").jsonArray.forEach { connection.execSQL(it.jsonPrimitive.content) }
             installConstraints(connection,setOf("metadata","ledgers","categories","entries","deletion_groups","budgets","source_identities","import_batches","import_members","preferences","operation_receipts"))
             if (version >= 5) installConstraints(connection, setOf("notification_candidates"))
+            if (version >= 6) installConstraints(connection, setOf("deferred_orders", "deferred_links"))
             if (version >= 4) installConstraints(connection, financialTables.values.toSet())
             insert(connection,"INSERT INTO metadata VALUES (?,?,?)",1,state.datasetId,state.contentVersion)
             state.ledgers.forEachIndexed { i,l -> insert(connection,"INSERT INTO ledgers(id,normalizedName,currency,position,payload) VALUES (?,?,?,?,?)",l.id,l.name,l.currency,i,json.encodeToString(l)) }
@@ -54,6 +55,34 @@ class MigrationTest {
             connection.execSQL("PRAGMA user_version=$version")
         }
     }
+    @Test fun v6AddsSnackOnceWithoutChangingExistingCategoryChoices() = runBlocking {
+        val directory = Files.createTempDirectory("dawnyew-v6-categories-").toFile()
+        val path = directory.resolve("ledger.db").absolutePath
+        val initial = state()
+        val primary = initial.ledgers.single().id
+        val second = Ledger(env.id(), "工作")
+        val existing = Category(env.id(), second.id, Direction.EXPENSE, "零食", enabled = false, sortOrder = 41)
+        val income = Category(env.id(), primary, Direction.INCOME, "零食", sortOrder = 52)
+        val old = initial.copy(ledgers = initial.ledgers + second,
+            categories = initial.categories.filter { it.name != "零食" }.map { it.copy(sortOrder = it.sortOrder * 3) } + existing + income)
+        try {
+            v1(path, old, 6)
+            val repo = RoomLedgerRepository(createDatabase(path), env)
+            val renamed = try {
+                repo.initialize()
+                val upgraded = repo.snapshot()
+                val snack = upgraded.categories.single { it.ledgerId == primary && it.direction == Direction.EXPENSE && it.name == "零食" }
+                assertEquals(old.categories, upgraded.categories.filterNot { it.id == snack.id })
+                assertTrue(snack.sortOrder > old.categories.filter { it.ledgerId == primary && it.direction == Direction.EXPENSE }.maxOf { it.sortOrder })
+                assertEquals(old.copy(categories = upgraded.categories, contentVersion = old.contentVersion + 1), upgraded)
+                repo.execute(Command.SaveCategory(primary, Direction.EXPENSE, "下午茶", snack.id, enabled = false, sortOrder = snack.sortOrder), env.id())
+                repo.snapshot()
+            } finally { repo.close() }
+            val reopened = RoomLedgerRepository(createDatabase(path), env)
+            try { reopened.initialize(); assertEquals(renamed, reopened.snapshot()) } finally { reopened.close() }
+        } finally { directory.deleteRecursively() }
+    }
+
     @Test fun realExportedV1MigratesWithoutLosingRowsAndEnforcesUniqueCommandId()=runBlocking {
         val directory=Files.createTempDirectory("dawnyew-v1-").toFile();val path=directory.resolve("ledger.db").absolutePath;val expected=state()
         try {

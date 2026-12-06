@@ -116,6 +116,19 @@ class PaymentScreenshotParserTest {
         assertNull(yearless.localDate)
     }
 
+    @Test fun systemClockDeliveryScheduleAndTariffPeriodsCannotCompeteWithALabelledBillDate() {
+        val clock = block("09:28 …", 8f).let { it.copy(polygon = it.polygon.map { p -> OcrPoint(p.x / 3, p.y) }) }
+        val indicators = block("5G 74", 9f).copy(polygon = clock.polygon.map { OcrPoint(it.x + 550, it.y) })
+        fun parse(vararg extra: String) = PaymentScreenshotParser.parse(OcrResult(listOf(clock, indicators) +
+            (listOf("支付成功", "-32.60", "交易时间 2025-04-1609:25:37") + extra)
+                .mapIndexed { i, text -> block(text, 90f + i * 40f) }, "fixture"))
+        val result = parse("09:35-09:45预计送达", "计费时段 08:00-10:00", "营业至凌晨3:00", "计划11:16前送达")
+        assertEquals(listOf("2025-04-16T09:25:37"), result.timeCandidates.map { it.value })
+        assertEquals(result.timeCandidates.single(), result.preferredTime)
+        assertNull(parse("付款时间 2025-04-15 08:52:47").preferredTime)
+        assertEquals(2, parse("⚫ 08:52", "⚫ 09:03").timeCandidates.count { it.date == null })
+    }
+
     @Test fun successfulSingleExpenseRequiresReview() {
         val candidate = PaymentScreenshotParser.parse(input("微信支付", "支付成功", "￥12.34", "商户全称：示例咖啡店", "支付时间 2026-10-18 12:34:56"))
         assertEquals(CaptureDisposition.REVIEW, candidate.disposition)

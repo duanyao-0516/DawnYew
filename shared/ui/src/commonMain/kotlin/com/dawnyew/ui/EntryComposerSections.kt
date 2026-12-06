@@ -208,20 +208,24 @@ import kotlinx.coroutines.flow.collect
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text("截图识别草稿 · 尚未记账", fontWeight = FontWeight.SemiBold)
             (draft.visibleCaptureWarnings + draft.duplicateMessages).forEach { Text(it, style = MaterialTheme.typography.bodyMedium) }
-            if (capture.timeCandidates.isNotEmpty()) {
-                val proposals = remember(capture.timeCandidates, draft.captureTimeReference) {
-                    capture.timeCandidates.map { it to draft.timeCompletion(it) }
+            val choices = remember(capture.timeCandidates, draft.captureTimeReference) { draft.captureTimeChoices }
+            if (choices.isNotEmpty()) {
+                val proposals = remember(choices, draft.captureTimeReference) {
+                    choices.map { it to draft.timeCompletion(it) }
                 }
-                Text("识别到的时间", style = MaterialTheme.typography.labelMedium)
+                Text(if (choices.any { it.source == CaptureTimeSource.CURRENT }) "时间选择" else "识别到的时间", style = MaterialTheme.typography.labelMedium)
                 val colors = MaterialTheme.colorScheme
                 val dark = colors.surface.luminance() < .5f
                 val selectedBackground = if (dark) colors.primaryContainer else colors.onPrimaryContainer
                 val selectedText = if (dark) colors.onPrimaryContainer else Color.White
                 Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(colors.surfaceContainerHigh).selectableGroup()) {
                     proposals.forEachIndexed { index, (item, completion) ->
-                        val shown = (completion?.occurrence ?: item.value).replace('T', ' ')
-                        val selected = draft.selectedCaptureTime == item && draft.occurrence == completion?.occurrence
-                        val prefix = "${item.source.label} · "
+                        val currentClock = item.source == CaptureTimeSource.CURRENT
+                        val shown = if (currentClock) "" else (completion?.occurrence ?: item.value).replace('T', ' ')
+                        val selected = if (currentClock) draft.selectedCaptureTime?.let {
+                            it.source == CaptureTimeSource.CURRENT && it.value == draft.occurrence
+                        } == true else draft.selectedCaptureTime == item && draft.occurrence == completion?.occurrence
+                        val prefix = if (currentClock) "使用当前时间" else "${item.source.label} · "
                         if (index > 0) HorizontalDivider(color = colors.outlineVariant)
                         Row(Modifier.fillMaxWidth().background(if (selected) selectedBackground else Color.Transparent)
                             .selectable(selected = selected, enabled = !busy, role = Role.RadioButton) {
@@ -245,7 +249,7 @@ import kotlinx.coroutines.flow.collect
                 val hint = draft.selectedTimeCompletion?.hintFor(draft.occurrence)
                 if (hint != null) Text(hint, style = MaterialTheme.typography.bodySmall)
                 else if (draft.selectedCaptureTime == null && proposals.any { it.second?.generatedRanges?.isNotEmpty() == true })
-                    Text("着色数字由本机时间补全，请选中后核对。", style = MaterialTheme.typography.bodySmall)
+                    Text("着色数字为补全值，请选中后核对。", style = MaterialTheme.typography.bodySmall)
             }
             if (draft.futureCaptureTime && draft.selectedTimeCompletion?.hintFor(draft.occurrence) == null)
                 Text("交易时间晚于本次核对时刻，请修改日期或时间。", color = MaterialTheme.colorScheme.error,

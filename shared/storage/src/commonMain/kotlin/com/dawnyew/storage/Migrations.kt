@@ -3,7 +3,10 @@ package com.dawnyew.storage
 import androidx.room.migration.Migration
 import androidx.sqlite.SQLiteConnection
 import androidx.sqlite.execSQL
+import com.dawnyew.core.Category
+import com.dawnyew.core.Direction
 import com.dawnyew.core.validateId
+import kotlin.uuid.Uuid
 import kotlinx.serialization.json.*
 
 /** Preserve all v1 business rows; invalid or duplicate durable command IDs abort the transaction. */
@@ -63,5 +66,43 @@ internal val MIGRATION_5_6 = object : Migration(5, 6) {
             FOREIGN KEY(entryId) REFERENCES entries(id) DEFERRABLE INITIALLY DEFERRED)""")
         connection.execSQL("CREATE INDEX index_deferred_links_orderId ON deferred_links(orderId)")
         installConstraints(connection, setOf("deferred_orders", "deferred_links"))
+    }
+}
+
+/** A user who later disables, renames or removes this category keeps that choice on every subsequent open. */
+internal val MIGRATION_6_7 = object : Migration(6, 7) {
+    override fun migrate(connection: SQLiteConnection) {
+        val missing = connection.prepare("""
+            SELECT l.id, COALESCE(MAX(json_extract(c.payload, '$.sortOrder')), -1) + 1
+            FROM ledgers l LEFT JOIN categories c ON c.ledgerId = l.id AND c.direction = 'EXPENSE'
+            GROUP BY l.id
+            HAVING COUNT(CASE WHEN c.normalizedName = '零食' THEN 1 END) = 0
+            ORDER BY l.position
+        """).use { rows ->
+            buildList {
+                while (rows.step()) {
+                    val sortOrder = rows.getLong(1).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                    add(Category(Uuid.random().toString(), rows.getText(0), Direction.EXPENSE, "零食", sortOrder = sortOrder))
+                }
+            }
+        }
+        if (missing.isEmpty()) return
+        var position = connection.prepare("SELECT COALESCE(MAX(position), -1) + 1 FROM categories").use {
+            check(it.step())
+            it.getLong(0)
+        }
+        connection.prepare("INSERT INTO categories (id,ledgerId,direction,normalizedName,position,payload) VALUES (?,?,?,?,?,?)").use { insert ->
+            for (category in missing) {
+                insert.bindText(1, category.id)
+                insert.bindText(2, category.ledgerId)
+                insert.bindText(3, category.direction.name)
+                insert.bindText(4, category.name)
+                insert.bindLong(5, position++)
+                insert.bindText(6, streamJson.encodeToString(category))
+                insert.step()
+                insert.reset()
+            }
+        }
+        connection.execSQL("UPDATE metadata SET contentVersion = contentVersion + 1")
     }
 }

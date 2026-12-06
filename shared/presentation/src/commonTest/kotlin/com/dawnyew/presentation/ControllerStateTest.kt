@@ -213,6 +213,28 @@ class ControllerStateTest {
         assertEquals(current.operationId,controller.editor.value!!.operationId)
         assertEquals("",controller.editor.value!!.note)
     }
+    @Test fun currentTimeChoiceUsesTheTapClockAndRechecksDuplicatesForTheNewDay() = runTest {
+        val repo = Repository(data)
+        val environment = Environment().apply { local = "2026-10-18T23:59:58" }
+        val controller = AppController(repo, environment, backgroundScope)
+        runCurrent()
+        controller.beginEditor("l1", capture = CaptureDraftUi("32.15", direction = Direction.EXPENSE))
+        runCurrent()
+        val initial = controller.editor.value!!
+        assertFalse(initial.canConfirmOccurrence)
+        val choice = initial.captureTimeChoices.single()
+        assertEquals(CaptureTimeSource.CURRENT, choice.source)
+        environment.local = "2026-10-19T00:00:10"
+        controller.change(EditorChange.CaptureTime(choice))
+        advanceTimeBy(150)
+        runCurrent()
+        val selected = controller.editor.value!!
+        assertEquals(environment.local, selected.occurrence)
+        assertTrue(selected.canConfirmOccurrence)
+        assertFalse(selected.confirmed)
+        assertEquals("2026-10-19", repo.duplicateCalls.last().third)
+    }
+
     @Test fun choosingAClockFillsFromOpeningTimeAcrossMidnightAndRequiresFreshConfirmation() = runTest {
         val repo = Repository(data)
         val environment = Environment().apply { local = "2026-10-18T23:59:42" }

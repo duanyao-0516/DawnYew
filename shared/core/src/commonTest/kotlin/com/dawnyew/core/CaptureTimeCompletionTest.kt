@@ -6,6 +6,26 @@ class CaptureTimeCompletionTest {
     private val anchor = "2024-03-01T00:00:37"
     private fun reading(date: String?, time: String?) = CaptureTimeCandidate(date, time, CaptureTimeSource.GALLERY)
 
+    @Test fun currentClockIsAnOptionalShortcutForMissingOldOrFutureEvidence() {
+        val now = "2026-12-05T10:30:00"
+        val old = reading("2026-12-04", "10:30:00")
+        val near = reading("2026-12-04", "10:30:01")
+        val future = reading("2026-12-05", "11:00:00")
+        assertEquals(listOf(currentTimeChoice(now)), emptyList<CaptureTimeCandidate>().withCurrentTimeChoice(now))
+        assertEquals(listOf(old, currentTimeChoice(now)), listOf(old).withCurrentTimeChoice(now))
+        assertEquals(listOf(near), listOf(near).withCurrentTimeChoice(now))
+        assertEquals(listOf(future, currentTimeChoice(now)), listOf(future).withCurrentTimeChoice(now))
+        assertEquals(listOf(old, near), listOf(old, near).withCurrentTimeChoice(now))
+    }
+
+    @Test fun minutePrecisionOnLabelledReceiptUsesZeroSecondsEvenIfOpenedLater() {
+        val item = CaptureTimeCandidate("2024-02-28", "09:15", CaptureTimeSource.ORDER)
+        val completion = assertNotNull(item.complete(anchor))
+        assertEquals("2024-02-28T09:15:00", completion.occurrence)
+        assertEquals(listOf(17..18), completion.generatedRanges)
+        assertTrue(completion.hint.orEmpty().contains("00"))
+    }
+
     @Test fun fillingAClockPreservesItsOriginalEvidenceAndMarksOnlyMissingDigits() {
         val item = reading(null, "00:00")
         val completion = assertNotNull(item.complete(anchor))

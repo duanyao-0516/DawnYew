@@ -90,7 +90,8 @@ internal object StoreTitleRow {
 }
 
 internal suspend fun readOcrLine(engine: PaddleOCR, image: Bitmap, title: OcrTextBlock, h: Float,
-    leftMargin: Float, verticalMargin: Float, zoom: Float, rightMargin: Float = .4f, horizontalStretch: Float = 1f): String? {
+    leftMargin: Float, verticalMargin: Float, zoom: Float, rightMargin: Float = .4f, horizontalStretch: Float = 1f,
+    allowSmallYuanSuffix: Boolean = false): String? {
     currentCoroutineContext().ensureActive()
     val points = title.polygon
     val left = floor(points.minOf { it.x } - h * leftMargin).toInt().coerceAtLeast(0)
@@ -110,10 +111,14 @@ internal suspend fun readOcrLine(engine: PaddleOCR, image: Bitmap, title: OcrTex
             if (!parts.zipWithNext().all { (a, b) ->
                     val first = a.box.points
                     val next = b.box.points
-                    first.maxOf { it.x } <= next.minOf { it.x } &&
+                    // A padded digit box can cover part of the much smaller trailing unit.
+                    val allowance = if (allowSmallYuanSuffix && parts.size == 2 && b.text.trim() == "元")
+                        (next.maxOf { it.x } - next.minOf { it.x }) * .5f else 0f
+                    first.maxOf { it.x } <= next.minOf { it.x } + allowance &&
                         first.maxOf { it.y } > next.minOf { it.y } && next.maxOf { it.y } > first.minOf { it.y }
                 }) return null
-            parts.joinToString("") { it.text }.trim().takeIf { it.length in 4..64 }
+            val minLength = if (allowSmallYuanSuffix) 2 else 4
+            parts.joinToString("") { it.text }.trim().takeIf { it.length in minLength..64 }
         } finally { if (view !== crop) view.recycle() }
     } catch (_: OCRError) {
         null

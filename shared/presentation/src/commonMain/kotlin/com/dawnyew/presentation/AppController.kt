@@ -7,7 +7,7 @@ import kotlinx.coroutines.flow.*
 data class AppUiState(val dataset:LedgerState?=null,val busy:Boolean=false,val message:String?=null,val savingPreference:Boolean=false)
 /** The occurrence keeps the recognized portion, from an empty value through a date, minutes or full seconds. */
 data class CaptureDraftUi(val amount:String="",val occurrence:String="",val note:String="",val warnings:List<String> = emptyList(),val supported:Boolean=true,val engineVersion:String?=null,val fingerprint:String?=null,val duplicateWarning:Boolean=false,val direction:Direction?=null,val autoBookEligible:Boolean=false,val timeCandidates:List<CaptureTimeCandidate> = emptyList(),val categoryHint:CaptureCategoryHint?=null,val timeWarnings:List<String> = emptyList(),
-    val merchant: String? = null)
+    val merchant: String? = null, val preferredTime: CaptureTimeCandidate? = null, val needsTimeChoice: Boolean = false)
 data class TemplateUi(val name:String,val reason:String)
 val billTemplates = com.dawnyew.protocol.TemplateRegistry.templates.map { TemplateUi(it.name,it.reason) }
 interface PlatformActions {
@@ -188,9 +188,10 @@ class AppController(val repository:LedgerRepository,val environment:DomainEnviro
                 is EditorChange.Time -> current.copy(time=change.value)
                 is EditorChange.CaptureTime -> {
                     val capture = current.capture
-                    val item = change.value
-                    if (capture == null || item !in capture.timeCandidates) current
+                    if (capture == null || change.value !in current.captureTimeChoices) current
                     else {
+                        val item = if (change.value.source == CaptureTimeSource.CURRENT)
+                            currentTimeChoice(environment.localNow()) else change.value
                         val suggested = current.timeCompletion(item)?.occurrence
                         current.copy(date = suggested?.substringBefore('T') ?: item.date.orEmpty(),
                             time = suggested?.substringAfter('T') ?: item.time.orEmpty(), selectedCaptureTime = item,

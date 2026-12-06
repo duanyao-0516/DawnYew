@@ -88,6 +88,7 @@ internal object CaptureRecognizer {
         val occurrence = when {
             day == null -> ""
             clock == null -> day
+            value.preferredTime?.receiptMinute == true -> "${day}T$clock:00"
             else -> "${day}T$clock"
         }
         val complete = isValidOccurrence(occurrence)
@@ -100,6 +101,7 @@ internal object CaptureRecognizer {
                 if (value.amountCandidates.isNotEmpty() && (value.amountMinor == null || value.amountCandidates.size > 1)) "候选金额：" + value.amountCandidates.joinToString { Money.format(it) } else null,
             ), engineVersion = engineVersion, fingerprint = fingerprint, direction = value.direction,
             autoBookEligible = value.autoBookEligible && complete, timeCandidates = value.timeCandidates,
+            preferredTime = value.preferredTime, needsTimeChoice = value.preferredTime == null && value.timeCandidates.isNotEmpty(),
             categoryHint = value.categoryHint, timeWarnings = value.timeWarnings + listOfNotNull(incompleteTime),
         ), value.missingBillExplanation, value.hasBillEvidence)
     }

@@ -79,7 +79,9 @@ class AndroidOfflineOcrEngine private constructor(context: Context) {
             TransactionTimeRow.recover(activeEngine, bitmap, blocks)
             CaptureTiming.mark("DY.timeReadEnd")
             StoreTitleRow.recover(activeEngine, bitmap, blocks)
+            ReceiptBranchRow.recover(activeEngine, bitmap, blocks)
             CaptureTiming.mark("DY.storeReadEnd")
+            rereadTripFare(activeEngine, bitmap, blocks)
             PaymentTenderRow.recover(activeEngine, bitmap, blocks)
             OcrResult(blocks, ENGINE_VERSION)
         } catch (cancelled: CancellationException) {
@@ -90,6 +92,20 @@ class AndroidOfflineOcrEngine private constructor(context: Context) {
             throw OfflineOcrException(OcrFailure.INVALID_IMAGE)
         } catch (_: Exception) {
             throw OfflineOcrException(OcrFailure.INFERENCE)
+        }
+    }
+
+    private suspend fun rereadTripFare(engine: PaddleOCR, image: Bitmap, blocks: MutableList<OcrTextBlock>) {
+        val fare = ReceiptAmountEvidence.incompleteTripFare(blocks) ?: return
+        val h = fare.polygon.maxOf { it.y } - fare.polygon.minOf { it.y }
+        if (h !in 8f..140f) return
+        // The small baseline-aligned unit can be missed by full-page detection. Require the
+        // original digits and an explicit yuan glyph in the same local reading.
+        val line = readOcrLine(engine, image, fare, h, leftMargin = .10f, verticalMargin = .09f,
+            zoom = 1.45f, rightMargin = .55f, allowSmallYuanSuffix = true) ?: return
+        val verified = line.filterNot(Char::isWhitespace)
+        if (verified == fare.text.trim() + "元") {
+            blocks[blocks.indexOf(fare)] = fare.copy(text = verified, reread = true)
         }
     }
 
@@ -193,7 +209,7 @@ class AndroidOfflineOcrEngine private constructor(context: Context) {
     }
 
     companion object {
-        const val ENGINE_VERSION = "ppocr-v5-mobile/ort-1.31.0-cpu-no-telemetry/bgr-6"
+        const val ENGINE_VERSION = "ppocr-v5-mobile/ort-1.31.0-cpu-no-telemetry/bgr-8"
         private val missingMonth = Regex("""20\d{2}年\d{2,4}日?\d{2}:\d{2}:\d{2}""")
         private val explicitMonth = Regex("""20\d{2}年\d{1,2}月\d{1,2}日\d{2}:\d{2}:\d{2}""")
         private fun compactDate(value: String) = value.filterNot(Char::isWhitespace).replace('：', ':')

@@ -82,6 +82,7 @@ class ScreenshotAmountRecognitionTest {
                                 .put("categoryHint", candidate.categoryHint?.name ?: JSONObject.NULL)
                                 .put("localDate", candidate.localDate ?: JSONObject.NULL)
                                 .put("localTime", candidate.localTime ?: JSONObject.NULL)
+                                .put("preferredTime", candidate.preferredTime?.value ?: JSONObject.NULL)
                                 .put("timeCandidates", JSONArray().apply {
                                     candidate.timeCandidates.forEach { choice ->
                                         put(JSONObject().put("source", choice.source.name).put("value", choice.value))

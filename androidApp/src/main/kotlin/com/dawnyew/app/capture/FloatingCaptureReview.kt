@@ -46,7 +46,7 @@ internal fun LedgerState.floatingReview(
     val duplicate = floatingDuplicate(draft.fingerprint, amount, draft.occurrence)
     val quickConfirm = duplicate == null && amount != null && draft.direction != null && category != null &&
         isValidOccurrence(draft.occurrence) && draft.occurrence <= capturedAt &&
-        draft.timeCandidates.size <= 1 && draft.warnings.isEmpty()
+        !draft.needsTimeChoice && draft.timeCandidates.size <= 1 && draft.warnings.isEmpty()
     val other = if (draft.direction == Direction.INCOME) "其他收入" else "其他支出"
     val trustedDefaults = (ledgers.size == 1 || ledger.id == preferred) && category?.name == other
     return FloatingCaptureReview(
@@ -54,6 +54,7 @@ internal fun LedgerState.floatingReview(
         ledgers, categories, ledger.id, category?.id, contentVersion, expiresAt,
         quickConfirmAllowed = quickConfirm, autoBookAllowed = draft.autoBookEligible && quickConfirm && trustedDefaults,
         defaultLedgerId = ledger.id, defaultCategoryId = category?.id, duplicate = duplicate,
+        selectedTimeCandidate = draft.preferredTime,
     )
 }
 
@@ -78,7 +79,7 @@ internal data class FloatingCaptureReview(
     val timeConfirmed: Boolean = false,
     val selectedTimeCandidate: CaptureTimeCandidate? = null,
 ) {
-    val requiresTimeChoice: Boolean get() = draft.timeCandidates.size > 1
+    val requiresTimeChoice: Boolean get() = draft.needsTimeChoice || draft.timeCandidates.size > 1 && draft.preferredTime == null
 
     fun acceptsTimeChoice(submission: FloatingCaptureSubmission): Boolean =
         !requiresTimeChoice || (submission == FloatingCaptureSubmission.PANEL && timeConfirmed)

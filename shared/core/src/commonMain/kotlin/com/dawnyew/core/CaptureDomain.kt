@@ -45,7 +45,7 @@ internal fun recordCapture(original: LedgerState, command: Command.RecordCapture
         if (command.categoryId == null) add("默认分类：${category.name}")
     }
     val suffix = if (decisions.isEmpty()) "" else "[截图记账：${decisions.joinToString("；")}]"
-    val note = captureNote(command.note, suffix)
+    val note = captureNote(command.note.ifBlank { suffix })
     val now = env.utcNow()
     val entry = Entry(env.id(), ledger.id, if (command.direction == Direction.INCOME) EntryKind.INCOME else EntryKind.EXPENSE,
         command.amountMinor, category.id, occurrence, note, createdAt = now, updatedAt = now,
@@ -69,17 +69,15 @@ fun captureFallbackCategoryName(categories: List<Category>, ledgerId: String, di
     return name
 }
 
-/** Keep the decision record even when an OCR merchant string reaches the note limit. */
-private fun captureNote(source: String, suffix: String): String {
-    val separator = if (source.isNotEmpty() && suffix.isNotEmpty()) "\n" else ""
-    val limit = 500 - codePointCount(suffix) - separator.length
+/** Preserve the full recognized or edited note up to the ledger limit, including supplementary characters. */
+private fun captureNote(source: String): String {
     var end = 0
     var count = 0
-    while (end < source.length && count < limit) {
+    while (end < source.length && count < 500) {
         end += if (source[end].isHighSurrogate()) 2 else 1
         count++
     }
-    return source.substring(0, end) + separator + suffix
+    return source.substring(0, end)
 }
 
 internal fun undoCapture(state: LedgerState, command: Command.UndoCapture, env: DomainEnvironment): Mutation {

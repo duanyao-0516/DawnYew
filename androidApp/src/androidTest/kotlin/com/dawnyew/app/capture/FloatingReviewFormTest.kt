@@ -109,6 +109,37 @@ private fun assertContentSizedChip(chip: RadioButton) {
 
 @RunWith(AndroidJUnit4::class)
 class FloatingReviewFormTest {
+    @Test fun trustedTimeAndOptionalCurrentClockWorkInTheSameFloatingReview() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        instrumentation.runOnMainSync {
+            val context = ContextThemeWrapper(instrumentation.targetContext, android.R.style.Theme_Material_Light_NoActionBar)
+            val opening = "2025-06-14T12:01:02"
+            val tap = "2025-06-14T12:01:17"
+            val printed = CaptureTimeCandidate("2025-06-11", "16:27", CaptureTimeSource.ORDER)
+            val draft = CaptureDraftUi("47.60", "2025-06-11T16:27:00", direction = Direction.EXPENSE,
+                timeCandidates = listOf(printed), preferredTime = printed)
+            val review = FloatingCaptureReview("time-fixture", opening, "dataset", draft,
+                listOf(Ledger("l", "日常")), listOf(Category("c", "l", Direction.EXPENSE, "购物")),
+                "l", "c", 1L, 1000L, false, false, selectedTimeCandidate = printed)
+            val controls = FloatingReviewForm.Controls(context)
+            val form = FloatingReviewForm(context, review, false, { tap }, {}, controls) { _, _ -> }
+            assertTrue(controls.confirm.isEnabled)
+            assertEquals("2025-06-11 16:27:00", controls.occurrence.text.toString())
+            assertTrue(descendants(form).filterIsInstance<Button>().single { it.text.startsWith("下单时间") }.isSelected)
+            descendants(form).filterIsInstance<Button>().single { it.text.toString() == "使用当前时间" }.performClick()
+            assertTrue(controls.confirm.isEnabled)
+            assertEquals(tap, form.snapshot().draft.occurrence)
+            assertEquals(CaptureTimeSource.CURRENT, form.snapshot().selectedTimeCandidate?.source)
+            val empty = review.copy(draft = draft.copy(timeCandidates = emptyList(), preferredTime = null, occurrence = ""), selectedTimeCandidate = null)
+            val blank = FloatingReviewForm.Controls(context)
+            val other = FloatingReviewForm(context, empty, false, { tap }, {}, blank) { _, _ -> }
+            assertFalse(blank.confirm.isEnabled)
+            descendants(other).filterIsInstance<Button>().single { it.text.toString() == "使用当前时间" }.performClick()
+            assertEquals(tap, other.snapshot().draft.occurrence)
+            assertTrue(blank.confirm.isEnabled)
+        }
+    }
+
     @Test fun chipSelectionAndTimeConfirmationSurviveSmallScreensAndLargeText() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         instrumentation.runOnMainSync {

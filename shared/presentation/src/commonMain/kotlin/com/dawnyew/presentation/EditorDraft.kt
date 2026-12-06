@@ -64,8 +64,17 @@ data class EditorDraft(
     val needsDiscardConfirmation get() = dirty || capture != null
     val occurrence: String get() = date + "T" + if (capture == null && time.length == 5) "$time:00" else time
     val hasValidOccurrence: Boolean get() = isValidOccurrence(occurrence)
-    val futureCaptureTime: Boolean get() = captureTimeReference?.let { hasValidOccurrence && occurrence > it } == true
-    val canConfirmOccurrence: Boolean get() = hasValidOccurrence && !futureCaptureTime
+    val captureTimeChoices: List<CaptureTimeCandidate> get() = captureTimeReference?.let { reference ->
+        capture?.timeCandidates?.withCurrentTimeChoice(reference)
+    }.orEmpty()
+    val futureCaptureTime: Boolean get() {
+        val reference = captureTimeReference ?: return false
+        val checkedAt = selectedCaptureTime?.takeIf { it.source == CaptureTimeSource.CURRENT }?.value ?: reference
+        return hasValidOccurrence && occurrence > checkedAt
+    }
+    private val needsTimeSelection: Boolean get() = capture?.needsTimeChoice == true && selectedCaptureTime == null &&
+        occurrence == capture.occurrence
+    val canConfirmOccurrence: Boolean get() = hasValidOccurrence && !futureCaptureTime && !needsTimeSelection
     fun timeCompletion(item: CaptureTimeCandidate) = captureTimeReference?.let(item::complete)
     val selectedTimeCompletion get() = selectedCaptureTime?.let(::timeCompletion)
     val generatedTimeRanges get() = selectedTimeCompletion?.generatedRangesFor(occurrence).orEmpty()
@@ -80,6 +89,7 @@ data class EditorDraft(
         duplicateCheckError?.let {invalid(it)}
         val selectedKind = kind ?: invalid("请选择这笔账单是收入还是支出")
         if (capture?.duplicateWarning == true && !duplicateAcknowledged) invalid("请核对疑似重复记录，并确认仍要保留本次账单")
+        if (needsTimeSelection) invalid("请选择或填写实际交易时间")
         if (futureCaptureTime) invalid("交易时间晚于本次核对时刻，请修改日期或时间")
         if (capture != null && !confirmed) invalid("请确认识别出的金额、日期、类型和分类")
         val minor = AmountCalculator.evaluate(amount)
@@ -142,7 +152,7 @@ data class EditorDraft(
                 reconciled = if (existing != null) details?.reconciled ?: false else false,
                 projectId = details?.projectId, merchantId = details?.merchantId,
                 tagIds = state.entryTags.filter { it.entryId == (existing ?: parent)?.id }.map { it.tagId }.toSet(),
-                captureTimeReference = now.takeIf { capture != null })
+                captureTimeReference = now.takeIf { capture != null }, selectedCaptureTime = capture?.preferredTime)
         }
     }
 }

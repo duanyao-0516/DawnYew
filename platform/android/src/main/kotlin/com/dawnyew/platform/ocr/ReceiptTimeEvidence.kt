@@ -21,6 +21,10 @@ internal object ReceiptTimeEvidence {
     private val calendar = """(?:(20\d{2})[-./年])?(\d{1,2})[-./月](\d{1,2})日?"""
     private val clock = """(\d{1,2}):(\d{2})(?::(\d{2}))?"""
     private val reading = Regex("""(?<![\d:./-])(?:$calendar(?:\s*[T ]?\s*$clock)?|$clock)(?![\d:.])""")
+    private val statusClock = Regex("""^\d{1,2}:\d{2}(?:\s*[^\d:]{1,4}|\s+[\dA-Za-z]{1,2})?$""")
+    private val clockWithIcon = Regex("""^\d{1,2}:\d{2}\s*[^\d\s:]$""")
+    private val serviceClock = Regex("""送达|配送时间|营业|营业至|计费时段|时段费|有效期|到期时间|可用时间""")
+    private val clockRange = Regex("""\d{1,2}:\d{2}\s*[-~～—至]\s*\d{1,2}:\d{2}""")
     private val joined = Regex("""(20\d{2})年(\d{2})月?(\d{2})(\d{2}:\d{2}:\d{2})""")
 
     fun galleryRegions(blocks: List<OcrTextBlock>): Set<OcrTextBlock> {
@@ -72,9 +76,24 @@ internal object ReceiptTimeEvidence {
             if (candidates.any { orderTime.containsMatchIn(it.text.trim()) }) return CaptureTimeSource.ORDER
             return if (block in gallery) CaptureTimeSource.GALLERY else CaptureTimeSource.SCREEN
         }
+        // A phone status bar includes a clock at the upper left and system symbols far to its right.
+        // Inspect the bounds of the actual screenshot content so clocks on the route card remain selectable.
+        val positioned = blocks.filter { it.polygon.size == 4 && it.polygon.all { p -> p.x.isFinite() && p.y.isFinite() } }
+        val right = positioned.maxOfOrNull { it.polygon.maxOf { p -> p.x } } ?: 0f
+        fun isStatusClock(block: OcrTextBlock, value: String): Boolean {
+            if (block.polygon.size != 4 || !statusClock.matches(value) || right <= 0f) return false
+            val bottom = block.polygon.maxOf { it.y }
+            val top = block.polygon.minOf { it.y }
+            return top >= 0 && top < (bottom - top) * 2 && block.polygon.maxOf { it.x } < right * .43f &&
+                (clockWithIcon.matches(value) || positioned.any { other -> other.polygon.minOf { it.x } > right * .50f &&
+                    PaymentScreenshotParser.sameRow(block, other) })
+        }
         return blocks.filter { it.confidence in .80f..1f }.flatMap { block ->
             val type = source(block)
             val original = block.text.trim().replaceFirst(printedTimeLabel, "").replace('：', ':').trim()
+            if (type == CaptureTimeSource.SCREEN && (isStatusClock(block, original) ||
+                    serviceClock.containsMatchIn(original) || clockRange.containsMatchIn(original)))
+                return@flatMap emptyList()
             val text = if (type == CaptureTimeSource.TRANSACTION || type == CaptureTimeSource.CREATION || type == CaptureTimeSource.ORDER)
                 joined.replace(original, "$1-$2-$3 $4") else original
             // A decimal amount such as 36.60 is not a month/day. Partial dates require an explicit Chinese month.

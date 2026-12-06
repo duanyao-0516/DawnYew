@@ -53,7 +53,7 @@ private class DurableConnection(private val delegate: SQLiteConnection) : SQLite
 
 internal fun database(builder: RoomDatabase.Builder<DawnYewDatabase>): DawnYewDatabase = builder
     .setDriver(DurableSQLiteDriver())
-    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
     .setQueryCoroutineContext(Dispatchers.IO)
     .setJournalMode(RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
     .addCallback(object : RoomDatabase.Callback() {

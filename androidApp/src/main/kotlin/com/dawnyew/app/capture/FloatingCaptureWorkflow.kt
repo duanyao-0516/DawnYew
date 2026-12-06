@@ -238,17 +238,14 @@ internal class FloatingCaptureWorkflow(private val app: DawnYewApplication, priv
     }
 
     private fun noteWithDefaults(review: FloatingCaptureReview): String {
+        if (review.draft.note.isNotBlank()) return review.draft.note
         val decisions = buildList {
             if (review.ledgerId == review.defaultLedgerId) review.ledgers.firstOrNull { it.id == review.ledgerId }?.let { add("默认账本：${it.name}") }
             if (review.categoryId != null && review.categoryId == review.defaultCategoryId)
                 review.categories.firstOrNull { it.id == review.categoryId }?.let { add("默认分类：${it.name}") }
         }
         if (decisions.isEmpty()) return review.draft.note
-        val suffix = "[截图记账：${decisions.joinToString("；")}]"
-        // Reserve room for provenance instead of allowing a long merchant string to truncate it.
-        val note = review.draft.note.codePoints().limit((499 - suffix.codePointCount(0, suffix.length)).toLong()).toArray()
-        val source = String(note, 0, note.size)
-        return listOf(source, suffix).filter { it.isNotBlank() }.joinToString("\n")
+        return "[截图记账：${decisions.joinToString("；")}]"
     }
 
     suspend fun resume(token: String, present: (FloatingCaptureReview) -> Boolean = FloatingCaptureAccessibilityService::showConfirmation) {

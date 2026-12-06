@@ -3,6 +3,7 @@ package com.dawnyew.core
 /** Receipt semantics only. A hint never establishes the direction of a transaction. */
 enum class CaptureCategoryHint(val direction: Direction, vararg names: String) {
     DINING(Direction.EXPENSE, "餐饮", "餐饮美食", "美食", "餐费", "餐饮支出"),
+    SNACKS(Direction.EXPENSE, "零食", "零食饮品", "饮品", "饮料", "鲜果", "水果"),
     SHOPPING(Direction.EXPENSE, "购物", "日用百货", "购物消费"),
     TRANSPORT(Direction.EXPENSE, "交通", "交通出行", "交通费"),
     HOUSING(Direction.EXPENSE, "居住", "住房", "生活缴费"),

@@ -131,7 +131,8 @@ internal class FloatingReviewForm(
         fields.addView(inlineInput("交易时间", occurrence))
         occurrence.hint = "YYYY-MM-DD HH:mm:ss"
         fields.addView(timeHint)
-        if (original.draft.timeCandidates.isNotEmpty()) {
+        val timeChoices = original.draft.timeCandidates.withCurrentTimeChoice(original.capturedAt)
+        if (timeChoices.isNotEmpty()) {
             val list = LinearLayout(context).apply {
                 orientation = VERTICAL
                 background = shape(field, 8, outline)
@@ -140,13 +141,17 @@ internal class FloatingReviewForm(
                 dividerDrawable = GradientDrawable().apply { setColor(outline); setSize(1, dp(1)) }
                 showDividers = SHOW_DIVIDER_MIDDLE
             }
-            original.draft.timeCandidates.forEach { candidate ->
+            timeChoices.forEach { candidate ->
                 val row = TimeOption(candidate, candidate.complete(original.capturedAt))
                 timeOptions.add(row)
                 list.addView(row, LayoutParams(-1, -2))
             }
             val hasGenerated = timeOptions.any { it.completion?.generatedRanges?.isNotEmpty() == true }
-            fields.addView(caption(if (hasGenerated) "识别到的时间 · 琥珀色数字由本机补全" else "识别到的时间"))
+            fields.addView(caption(when {
+                hasGenerated -> "候选时间 · 琥珀色数字为补全值"
+                timeChoices.any { it.source == CaptureTimeSource.CURRENT } -> "时间选择"
+                else -> "识别到的时间"
+            }))
             fields.addView(list)
         }
         note.filters = arrayOf(InputFilter.LengthFilter(500))
@@ -294,7 +299,9 @@ internal class FloatingReviewForm(
     private inner class TimeOption(val candidate: CaptureTimeCandidate, val completion: CaptureTimeCompletion?) :
         Button(this@FloatingReviewForm.context) {
         private val value = completion?.occurrence ?: candidate.value
-        private val title = candidate.source.label + " · "
+        private val currentClock = candidate.source == CaptureTimeSource.CURRENT
+        private val title = if (currentClock) "使用当前时间" else candidate.source.label + " · "
+        private val shownValue = if (currentClock) "" else value.replace('T', ' ')
 
         init {
             isAllCaps = false; textSize = 14f; typeface = Typeface.DEFAULT
@@ -304,12 +311,14 @@ internal class FloatingReviewForm(
             minHeight = dp(if (roomyTargets) 48 else 36); minimumHeight = minHeight
             stateListAnimator = null; elevation = 0f
             setPadding(dp(10), dp(4), dp(10), dp(4))
-            contentDescription = listOfNotNull(title + value.replace('T', ' '), completion?.hint).joinToString("。")
+            contentDescription = listOfNotNull(title + shownValue, completion?.hint).joinToString("。")
             setOnClickListener {
                 writingCandidate = true
-                selectedCandidate = candidate
-                selectedTime = completion
-                occurrence.setText(value.replace('T', ' '))
+                val choice = if (currentClock) currentTimeChoice(now()) else candidate
+                selectedCandidate = choice
+                selectedTime = if (currentClock) choice.complete(original.capturedAt) else completion
+                val entered = selectedTime?.occurrence ?: choice.value
+                occurrence.setText(entered.replace('T', ' '))
                 occurrence.setSelection(occurrence.length())
                 writingCandidate = false
                 timeConfirmed = isValidOccurrence(value)
@@ -323,7 +332,7 @@ internal class FloatingReviewForm(
             isSelected = chosen
             setTextColor(if (chosen) Color.WHITE else ink)
             background = ripple(shape(if (chosen) chosenTimeFill else field, 0))
-            val label = SpannableStringBuilder(title).append(value.replace('T', ' '))
+            val label = SpannableStringBuilder(title).append(shownValue)
             completion?.generatedRanges?.forEach { range ->
                 val start = title.length + range.first
                 val end = title.length + range.last + 1
@@ -345,7 +354,10 @@ internal class FloatingReviewForm(
         // Keep the original evidence separately when an edit changes some of its generated components.
         val chosen = selectedCandidate?.takeIf { (generated?.occurrence ?: it.value) == value }
             ?: timeOptions.singleOrNull()?.candidate?.takeIf { selectedCandidate == null && timeValid && it.value == value }
-        timeOptions.forEach { it.paintSelection(it.candidate == chosen) }
+        timeOptions.forEach { option ->
+            option.paintSelection(option.candidate == chosen ||
+                chosen?.source == CaptureTimeSource.CURRENT && option.candidate.source == CaptureTimeSource.CURRENT)
+        }
         val editable = occurrence.text
         editable.getSpans(0, editable.length, ForegroundColorSpan::class.java).filter { it.foregroundColor == amber }.forEach(editable::removeSpan)
         generated?.generatedRangesFor(value)?.forEach { range ->
@@ -376,6 +388,7 @@ internal class FloatingReviewForm(
             future -> "晚于当前时间，请核实日期"
             timeNeedsChoice -> "请点选一个时间或手动修改"
             !timeValid -> "请点选候选或补全日期和时分秒"
+            original.draft.preferredTime != null && !timeConfirmed -> "${original.draft.preferredTime?.source?.label}已填入"
             else -> original.draft.timeWarnings.joinToString(" ")
         }, timeResolved && timeConfirmed, !timeResolved)
         remaining.filter { it !in amounts && it !in directions }.forEach { issue("提示", it, false, false) }

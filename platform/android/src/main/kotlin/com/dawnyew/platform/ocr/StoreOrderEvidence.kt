@@ -28,13 +28,24 @@ internal object StoreOrderEvidence {
             return PaymentCaptureCandidate(CaptureDisposition.DEFERRED, messages = listOf("该订单使用先用后付，尚未实际扣款。"),
                 deferred = evidence)
         }
-        val zero = texts.any { zeroPaid.matches(it) } || blocks.any { label ->
+        val inlineZeros = blocks.filter { it.confidence in .85f..1f && zeroPaid.matches(it.text.trim()) }
+        val splitZero = blocks.any { label ->
             label.confidence in .85f..1f && actualPaidLabel.matches(label.text.trim()) &&
                 blocks.singleOrNull { PaymentScreenshotParser.sameRow(label, it) }?.let {
                     it.confidence in .85f..1f && zeroValue.matches(it.text.trim())
                 } == true
         }
-        return if (zero) PaymentCaptureCandidate(CaptureDisposition.UNSUPPORTED, messages = listOf("订单显示实付款为零，本次未记账。请在实际扣款后识别扣款凭证。")) else null
+        if (!splitZero && (inlineZeros.isEmpty() || allZeroPricesBelongToGifts(blocks, inlineZeros))) return null
+        return PaymentCaptureCandidate(CaptureDisposition.UNSUPPORTED, messages = listOf("订单显示实付款为零，本次未记账。请在实际扣款后识别扣款凭证。"))
+    }
+
+    private fun allZeroPricesBelongToGifts(blocks: List<OcrTextBlock>, prices: List<OcrTextBlock>): Boolean {
+        val gifts = blocks.filter { it.confidence in .85f..1f && "赠品" in it.text }
+        if (prices.any { price -> gifts.none { PaymentScreenshotParser.sameRow(it, price) } }) return false
+        val amount = ReceiptAmountEvidence.read(blocks)
+        if (amount.source != ReceiptAmountEvidence.Source.DELIVERY_TOTAL) return false
+        val summaryTop = amount.summary.mapNotNull(::top).minOrNull() ?: return false
+        return prices.all { it.polygon.maxOf { point -> point.y } <= summaryTop }
     }
 
     private val title = Regex("""^[<〈‹←《\s]*订单详情$""")
