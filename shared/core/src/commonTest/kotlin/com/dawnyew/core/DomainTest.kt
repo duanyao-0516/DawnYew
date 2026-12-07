@@ -41,6 +41,43 @@ class DomainTest {
         assertEquals(-7000, stats.netExpense)
         assertEquals(7000, stats.refunds)
     }
+
+    @Test fun recognizedRefundKeepsItsOriginalExpenseAndIsSavedOnce() {
+        val state = expense(engine.initialState())
+        val original = state.entries.single()
+        val source = RefundCaptureSource(state.datasetId, "b".repeat(64), "offline-test")
+        val command = Command.AddRefund(original.id, 10, "2026-10-16T02:13:09", "接送机", capture = source)
+        val saved = apply(state, command)
+        val refund = saved.entries.single { it.kind == EntryKind.REFUND }
+        assertEquals(original, saved.entries.single { it.kind == EntryKind.EXPENSE })
+        assertEquals(original.id, refund.parentExpenseId)
+        assertEquals(OriginKind.OCR, refund.originKind)
+        assertEquals(source.fingerprint, refund.captureFingerprint)
+        assertEquals(saved.entries, apply(saved, command).entries)
+        assertFailsWith<DomainException> { apply(saved, command.copy(capture = source.copy(datasetId = env.id()))) }
+        assertFailsWith<DomainException> { apply(saved, command.copy(capture = source.copy(fingerprint = "c".repeat(64)))) }
+    }
+
+    @Test fun refundCandidatesUseLiveBalancesAndOnlyRankAmongEligibleOriginalPayments() {
+        val initial = expense(engine.initialState())
+        val base = initial.entries.single()
+        val matching = base.copy(id = "shop", amountMinor = 150, note = "原商品商店")
+        val refund = base.copy(id = "previous", kind = EntryKind.REFUND, parentExpenseId = matching.id, amountMinor = 50)
+        val rest = base.copy(id = "recent", occurrence = "2026-10-16T12:00:00")
+        val exact = base.copy(id = "exact", amountMinor = 100)
+        val state = initial.copy(
+            ledgers = initial.ledgers + initial.ledgers.single().copy(id = "archive", archived = true),
+            entries = listOf(matching, refund, exact, rest, base.copy(id = "fully", amountMinor = 50),
+                refund.copy(id = "fully-refunded", parentExpenseId = "fully"),
+                refund.copy(id = "undone", deletionGroupId = "deleted"),
+                base.copy(id = "future", occurrence = "2026-10-18T09:00:00"), base.copy(id = "recycled", deletionGroupId = "deleted"),
+                base.copy(id = "archived", ledgerId = "archive"), base.copy(id = "insufficient", amountMinor = 99)),
+        )
+        val candidates = state.refundExpenseCandidates(100, "2026-10-17T00:00:00", "商品商店")
+        assertEquals(listOf("shop", "exact", "recent"), candidates.map { it.expense.id })
+        assertEquals(100L, candidates.first().remainingMinor)
+        assertEquals(listOf("recent"), candidates.forRefund(101, null).map { it.expense.id })
+    }
     @Test fun expenseCannotShrinkBelowRefundOrChangeKind() {
         var s = expense(engine.initialState())
         val e = s.entries.single()

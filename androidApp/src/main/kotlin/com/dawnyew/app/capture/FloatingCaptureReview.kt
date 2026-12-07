@@ -3,6 +3,7 @@ package com.dawnyew.app.capture
 import com.dawnyew.core.CaptureTimeCandidate
 import com.dawnyew.core.deferredMatches
 import com.dawnyew.core.Direction
+import com.dawnyew.core.EntryKind
 import com.dawnyew.core.Money
 import com.dawnyew.core.captureFallbackCategoryName
 import com.dawnyew.core.hasCaptureAmountMatch
@@ -11,6 +12,8 @@ import com.dawnyew.core.selectCaptureCategory
 import com.dawnyew.core.Category
 import com.dawnyew.core.LedgerState
 import com.dawnyew.core.Ledger
+import com.dawnyew.core.RefundExpenseCandidate
+import com.dawnyew.core.refundExpenseCandidates
 import com.dawnyew.presentation.CaptureDraftUi
 
 internal enum class FloatingCaptureSubmission { PANEL, NOTIFICATION, AUTOMATIC }
@@ -20,12 +23,20 @@ internal sealed interface FloatingCaptureDuplicate {
     data class SameDayAmount(val day: String, val amountMinor: Long, val contentVersion: Long) : FloatingCaptureDuplicate
 }
 
-internal fun LedgerState.floatingDuplicate(fingerprint: String?, amountMinor: Long?, occurrence: String): FloatingCaptureDuplicate? {
+internal fun LedgerState.floatingDuplicate(fingerprint: String?, amountMinor: Long?, occurrence: String,
+                                          excludingExpenseId: String? = null): FloatingCaptureDuplicate? {
     if (fingerprint != null && entries.any { it.captureFingerprint == fingerprint }) return FloatingCaptureDuplicate.ExactImage
     val day = occurrence.substringBefore('T')
-    return if (amountMinor != null && hasCaptureAmountMatch(amountMinor, day))
+    return if (amountMinor != null && hasCaptureAmountMatch(amountMinor, day, excludingExpenseId))
         FloatingCaptureDuplicate.SameDayAmount(day, amountMinor, contentVersion)
     else null
+}
+
+private fun LedgerState.soleMatchingExpense(draft: CaptureDraftUi, duplicate: FloatingCaptureDuplicate?): String? {
+    if (!draft.isRefund || duplicate !is FloatingCaptureDuplicate.SameDayAmount) return null
+    val expense = entries.singleOrNull { it.kind == EntryKind.EXPENSE && it.amountMinor == duplicate.amountMinor &&
+        it.localDate == duplicate.day } ?: return null
+    return expense.id.takeUnless { hasCaptureAmountMatch(duplicate.amountMinor, duplicate.day, it) }
 }
 
 internal class FloatingCaptureRecheck(val review: FloatingCaptureReview) : Exception()
@@ -44,7 +55,7 @@ internal fun LedgerState.floatingReview(
     val category = selectCaptureCategory(categories, ledger.id, draft.direction, draft.categoryHint)
     val amount = runCatching { Money.parse(draft.amount) }.getOrNull()
     val duplicate = floatingDuplicate(draft.fingerprint, amount, draft.occurrence)
-    val quickConfirm = duplicate == null && amount != null && draft.direction != null && category != null &&
+    val quickConfirm = !draft.isRefund && duplicate == null && amount != null && draft.direction != null && category != null &&
         isValidOccurrence(draft.occurrence) && draft.occurrence <= capturedAt &&
         !draft.needsTimeChoice && draft.timeCandidates.size <= 1 && draft.warnings.isEmpty()
     val other = if (draft.direction == Direction.INCOME) "其他收入" else "其他支出"
@@ -55,6 +66,8 @@ internal fun LedgerState.floatingReview(
         quickConfirmAllowed = quickConfirm, autoBookAllowed = draft.autoBookEligible && quickConfirm && trustedDefaults,
         defaultLedgerId = ledger.id, defaultCategoryId = category?.id, duplicate = duplicate,
         selectedTimeCandidate = draft.preferredTime,
+        refundExpenses = if (draft.isRefund) refundExpenseCandidates(null, null, draft.merchant) else emptyList(),
+        duplicateExpenseId = soleMatchingExpense(draft, duplicate),
     )
 }
 
@@ -78,6 +91,9 @@ internal data class FloatingCaptureReview(
     val acknowledgedDuplicate: FloatingCaptureDuplicate.SameDayAmount? = null,
     val timeConfirmed: Boolean = false,
     val selectedTimeCandidate: CaptureTimeCandidate? = null,
+    val refundExpenses: List<RefundExpenseCandidate> = emptyList(),
+    val refundParentId: String? = null,
+    val duplicateExpenseId: String? = null,
 ) {
     val requiresTimeChoice: Boolean get() = draft.needsTimeChoice || draft.timeCandidates.size > 1 && draft.preferredTime == null
 
@@ -89,6 +105,14 @@ internal data class FloatingCaptureReview(
 
     /** A changed or newly available destination must be shown before writing, including virtual fallback names. */
     fun hasCurrentFiling(state: LedgerState): Boolean {
+        if (refundParentId != null) {
+            val amount = runCatching { Money.parse(draft.amount) }.getOrNull() ?: return false
+            val previous = refundExpenses.find { it.expense.id == refundParentId } ?: return false
+            val latest = state.refundExpenseCandidates(amount, draft.occurrence, draft.merchant)
+                .find { it.expense.id == refundParentId } ?: return false
+            return previous == latest && categories.find { it.id == previous.expense.categoryId }?.name ==
+                state.categories.find { it.id == latest.expense.categoryId }?.name
+        }
         val direction = draft.direction ?: return false
         val ledger = state.ledgers.firstOrNull { it.id == ledgerId && !it.archived } ?: return false
         if (ledger.name != ledgers.firstOrNull { it.id == ledgerId }?.name) return false
@@ -121,6 +145,8 @@ internal data class FloatingCaptureReview(
         return copy(
             contentVersion = state.contentVersion, duplicate = match, acknowledgedDuplicate = null,
             ledgers = available, categories = state.categories, ledgerId = ledger?.id ?: ledgerId, categoryId = category?.id,
+            refundExpenses = if (draft.isRefund) state.refundExpenseCandidates(null, null, draft.merchant) else emptyList(),
+            duplicateExpenseId = state.soleMatchingExpense(draft, match),
             quickConfirmAllowed = false, autoBookAllowed = false,
             draft = draft.copy(duplicateWarning = match != null, warnings = (draft.warnings +
                 "请重新核对当前填写的账单后保存。").distinct()),

@@ -71,13 +71,13 @@ internal class FloatingReviewForm(
         gravity = Gravity.CENTER_VERTICAL
         val cat = FloatingCatView(context).apply { importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO }
         addView(cat, LayoutParams(dp(23), dp(23)).apply { marginEnd = dp(6) })
-        addView(text("确认这笔记账", 18f, ink).apply { typeface = Typeface.DEFAULT_BOLD })
+        addView(text(if (original.draft.isRefund) "确认这笔退款" else "确认这笔记账", 18f, ink).apply { typeface = Typeface.DEFAULT_BOLD })
     }
     private val fields = LinearLayout(context).apply { orientation = VERTICAL }
     private val actions = LinearLayout(context)
     private val ledgers = original.ledgers.filterNot { it.archived }
     private var ledgerId = ledgers.find { it.id == original.ledgerId }?.id ?: ledgers.firstOrNull()?.id
-    private var direction = original.draft.direction
+    private var direction = if (original.draft.isRefund) Direction.INCOME else original.draft.direction
     private var categoryId = original.categoryId
     private var timeConfirmed = original.timeConfirmed
     private var amountEdited = false
@@ -92,6 +92,7 @@ internal class FloatingReviewForm(
     private val directions = ReviewChipFlow(context)
     private val books = ReviewChipFlow(context)
     private val categories = ReviewChipFlow(context)
+    private val refundOptions = if (original.draft.isRefund) FloatingRefundOptions(context, original, ink, ::refresh) else null
     private val timeHint = text("", 12f, amber)
     private val checks = text("", 13f, secondary)
     private val status = text("", 12f, secondary)
@@ -117,7 +118,9 @@ internal class FloatingReviewForm(
         val type = group("收支方向", directions)
         val firstRow = LinearLayout(context)
         val sideBySide = resources.configuration.screenWidthDp >= 335 && resources.configuration.fontScale <= 1.35f
-        if (sideBySide) {
+        if (refundOptions != null) {
+            firstRow.addView(money, LayoutParams(-1, -2))
+        } else if (sideBySide) {
             firstRow.addView(money, LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) })
             firstRow.addView(type, LayoutParams(0, -2, 1f))
         } else {
@@ -126,6 +129,7 @@ internal class FloatingReviewForm(
         }
         fields.addView(checks)
         fields.addView(firstRow)
+        refundOptions?.let { fields.addView(group("关联原支出", it)) }
         fields.addView(books)
         fields.addView(categories)
         fields.addView(inlineInput("交易时间", occurrence))
@@ -346,6 +350,10 @@ internal class FloatingReviewForm(
         val amountMinor = runCatching { Money.parse(amount.text.toString().trim()) }.getOrNull()
         val value = enteredTime()
         val timeValid = isValidOccurrence(value)
+        refundOptions?.update(amountMinor, value.takeIf { timeValid })
+        val linked = refundOptions?.selectedId != null
+        books.visibility = if (linked) GONE else VISIBLE
+        categories.visibility = if (linked) GONE else VISIBLE
         val future = timeValid && value > now()
         val timeNeedsChoice = original.requiresTimeChoice && !timeConfirmed
         val timeResolved = timeValid && !future && !timeNeedsChoice
@@ -365,7 +373,8 @@ internal class FloatingReviewForm(
         }
         timeHint.text = generated?.hintFor(value).orEmpty()
         timeHint.visibility = if (timeHint.text.isEmpty()) GONE else VISIBLE
-        val suspectMatches = duplicate != null && amountMinor == duplicate.amountMinor && value.substringBefore('T') == duplicate.day
+        val suspectMatches = duplicate != null && amountMinor == duplicate.amountMinor && value.substringBefore('T') == duplicate.day &&
+            !(linked && refundOptions?.selectedId == original.duplicateExpenseId)
         duplicateChoice.visibility = if (suspectMatches) VISIBLE else GONE
         if (!suspectMatches && duplicateChoice.isChecked) duplicateChoice.isChecked = false
         val report = SpannableStringBuilder()
@@ -402,6 +411,7 @@ internal class FloatingReviewForm(
             if (ledgerId == null) add("账本")
             if (!timeResolved) add("交易时间")
             if (suspectMatches && !duplicateChoice.isChecked) add("疑似重复")
+            if (refundOptions?.selectionValid == false) add("原支出")
         }
         val resolved = buildList {
             if (original.draft.amount.isBlank() && amountMinor != null) add("金额")
@@ -421,10 +431,11 @@ internal class FloatingReviewForm(
         }
         status.setPadding(0, dp(4), 0, 0)
         status.visibility = if (status.text.isEmpty() || cramped) GONE else VISIBLE
-        confirm.isEnabled = (!suspectMatches || duplicateChoice.isChecked) && direction != null && ledgerId != null && timeResolved && amountMinor != null
+        confirm.isEnabled = blockers.isEmpty()
         confirm.alpha = if (confirm.isEnabled) 1f else .45f
     }
     fun snapshot(): FloatingCaptureReview = original.copy(ledgerId = ledgerId ?: original.ledgerId, categoryId = categoryId,
+        refundParentId = refundOptions?.selectedId,
         selectedTimeCandidate = selectedCandidate, timeConfirmed = timeConfirmed, acknowledgedDuplicate = duplicate?.takeIf { duplicateChoice.isChecked && duplicateChoice.visibility == VISIBLE },
         draft = original.draft.copy(occurrence = enteredTime(), direction = direction,
             amount = amount.text.toString().trim(), note = note.text.toString().trim()))

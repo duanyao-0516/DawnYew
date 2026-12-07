@@ -19,6 +19,7 @@ data class CaptureBookingRequest(
     val duplicateReviewVersion: Long? = null,
     val deferredOrderId: String? = null,
     val deferredFinish: Boolean = false,
+    val refundParentId: String? = null,
 )
 
 /** `created` means this request created the entry, including a receipt replay of that request. */
@@ -36,6 +37,7 @@ data class CaptureBookingOutcome(
     val categoryName: String,
     val occurrence: String,
     val note: String,
+    val isRefund: Boolean = false,
 )
 
 /**
@@ -48,23 +50,30 @@ class CaptureBookingCoordinator(private val repository: LedgerRepository) {
 
     suspend fun record(request: CaptureBookingRequest, expectedDatasetId: String, expectedVersion: Long? = null,
                        beforeWrite: () -> Unit = {}, onWriteReturned: (String) -> Unit = {}): CaptureBookingOutcome = gate.withLock {
-        val capture = Command.RecordCapture(expectedDatasetId, request.amountMinor, request.direction,
-            request.capturedAt, request.fingerprint, request.engineVersion, request.occurrence,
-            request.note, request.ledgerId, request.categoryId, request.duplicateReviewVersion)
-        val orderId = request.deferredOrderId
-        val command = if (orderId == null) capture else Command.WithDeferredSettlement(expectedDatasetId, orderId, capture, request.deferredFinish)
-        val (state, entryId) = commit(command, request.operationId, expectedDatasetId, "RecordCapture",
+        val command = if (request.refundParentId != null) {
+            if (request.direction != Direction.INCOME || request.deferredOrderId != null) invalid("退款须作为入账，不能关联待扣订单")
+            Command.AddRefund(request.refundParentId, request.amountMinor, request.occurrence, request.note,
+                capture = RefundCaptureSource(expectedDatasetId, request.fingerprint, request.engineVersion, request.duplicateReviewVersion))
+        } else {
+            val capture = Command.RecordCapture(expectedDatasetId, request.amountMinor, request.direction,
+                request.capturedAt, request.fingerprint, request.engineVersion, request.occurrence,
+                request.note, request.ledgerId, request.categoryId, request.duplicateReviewVersion)
+            val orderId = request.deferredOrderId
+            if (orderId == null) capture else Command.WithDeferredSettlement(expectedDatasetId, orderId, capture, request.deferredFinish)
+        }
+        val (state, entryId) = commit(command, request.operationId, expectedDatasetId, stableCommandType(command),
             expectedVersion, beforeWrite, onWriteReturned)
         val entry = state.entries.firstOrNull { it.id == entryId }
             ?: uncertain("截图账单保存回执存在，但账单已不可用")
-        if (entry.captureFingerprint != request.fingerprint || entry.kind == EntryKind.REFUND)
+        val created = entry.creationOperationId == request.operationId
+        if (entry.captureFingerprint != request.fingerprint || created && entry.parentExpenseId != request.refundParentId)
             uncertain("截图账单保存结果与本次图片不一致")
         val ledger = state.ledgers.firstOrNull { it.id == entry.ledgerId } ?: uncertain("截图账单的账本已不可用")
         val category = state.categories.firstOrNull { it.id == entry.categoryId } ?: uncertain("截图账单的分类已不可用")
         CaptureBookingOutcome(state.datasetId, request.operationId, entry.id, entry.creationOperationId,
-            entry.revision, entry.creationOperationId == request.operationId, entry.active, entry.amountMinor,
-            if (entry.kind == EntryKind.INCOME) Direction.INCOME else Direction.EXPENSE,
-            ledger.name, category.name, entry.occurrence, entry.note)
+            entry.revision, created, entry.active, entry.amountMinor,
+            if (entry.kind == EntryKind.EXPENSE) Direction.EXPENSE else Direction.INCOME,
+            ledger.name, category.name, entry.occurrence, entry.note, entry.kind == EntryKind.REFUND)
     }
 
     /** Returns true only after a verified, acknowledged undo; replaying the same undo is safe. */

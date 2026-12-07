@@ -16,7 +16,10 @@ internal data class ReceiptAmountEvidence(
     val printedSigns: Set<Direction>,
 ) {
     enum class Resolution { INSUFFICIENT, UNIQUE, CONFLICT }
-    enum class Source { PAID, RECEIVED, PAYMENT_SUMMARY, ORDER_TENDER, TENDER_BREAKDOWN, TRIP_FARE, DELIVERY_TOTAL, STATEMENT }
+    enum class Source { PAID, RECEIVED, PAYMENT_SUMMARY, ORDER_TENDER, TENDER_BREAKDOWN, CUSTOMER_RECEIPT, TRIP_FARE, DELIVERY_TOTAL, STATEMENT }
+
+    data class FareRegion(val heading: OcrTextBlock, val label: OcrTextBlock, val previous: List<OcrTextBlock>,
+        val amountMinor: Long? = null, val savings: String? = null)
 
     private data class Field(val minor: Long, val direction: Direction?, val source: Source, val row: Row,
         val isTotal: Boolean = false, val sign: Direction? = null)
@@ -57,16 +60,26 @@ internal data class ReceiptAmountEvidence(
         private val success = setOf("支付成功", "付款成功", "扣款成功")
         private val bareValue = Regex("""(?:[￥¥]|人民币|[+−-]|\d).*""")
         private val itemPrices = setOf("到手", "到手价", "实付价", "商品价格", "标价", "原价", "单价")
-        private val tripFinished = Regex("""(?:行程(?:已)?结束|行程已完成)(?:[|｜·，,：:\s].*)?""")
+        private const val TRIP_STATUS = "(?:行程(?:已)?结束|行程已完成)"
+        private val tripFinished = Regex("""$TRIP_STATUS(?:[|｜丨·，,：:\s].*)?""")
+        private val tripSummary = Regex("""$TRIP_STATUS\s*[|｜丨·]?\s*(全程\s*\d+(?:\.\d+)?\s*公里[，,\s]+\d+\s*分钟)""")
+        private val clippedTripSummary = Regex("""[\p{IsHan}]{0,6}(?:结束|完成)\s*[|｜丨·]?\s*全程\s*\d+(?:\.\d+)?\s*[公里]{1,2}[，,\s]+\d+\s*分钟""")
         private val passengerActions = setOf("联系司机", "打赏司机", "评价司机", "呼叫返程", "再来一单呼叫返程")
         private val fareLabel = Regex("""(?:费用说明|费用明细|车费明细)\s*[>›〉]?""")
-        private val fare = Regex("""(?:$CURRENCY\s*($NUMBER)\s*元?|($NUMBER)\s*元)\s*[▴▾▲▼]?\s*${fareLabel.pattern}""")
+        private const val YUAN_AMOUNT = "(?:$CURRENCY\\s*$NUMBER\\s*元?|$NUMBER\\s*元)"
+        private const val SAVINGS = "(?:(?:已|共)?(?:优惠|节省|立减))\\s*[:：]?\\s*$YUAN_AMOUNT"
+        private val fare = Regex("""(?:$CURRENCY\s*($NUMBER)\s*元?|($NUMBER)\s*元)\s*(?:$SAVINGS\s*)?[▴▾▲▼]?\s*${fareLabel.pattern}""")
+        private val fareAmount = Regex(YUAN_AMOUNT)
+        private val fareSavings = Regex("""$SAVINGS\s*[▴▾▲▼]?""")
         private val fulfillment = Regex("""配送地址|收货地址|预约配送|预计.{0,12}送达|商品准备中""")
         private val deliveryCharge = Regex("""(?:基础|用户)?(?:配送费|打包费|包装费)|商品总额""")
         private val itemPaid = Regex("""^实付\s*[:：]?\s*(?=$CURRENCY|\d)""")
         private val itemAttribute = Regex("""^(?:规格|单价|数量)\s*[:：]""")
         private val totalLabel = Regex("""^(?:订单)?(?:合计|总计)""")
-        private val netTotal = Regex("""${totalLabel.pattern}\s*[:：]?\s*(?:(?:已|共|总)优惠\s*(?:$CURRENCY\s*$NUMBER\s*元?|$NUMBER\s*元)\s*)?$CURRENCY\s*($NUMBER)\s*元?\s*[>›〉]?""")
+        // The savings figure is informational. Its unit may be missing or read as a percent sign
+        // at low resolution. The separate, final order amount still needs a clear yuan marker.
+        private const val ORDER_SAVINGS = "(?:已|共|总)优惠\\s*(?:$CURRENCY|[%％])?\\s*$NUMBER\\s*(?:元|[%％])?"
+        private val netTotal = Regex("""${totalLabel.pattern}\s*[:：]?\s*(?:$ORDER_SAVINGS\s*)?$CURRENCY\s*($NUMBER)\s*元?\s*[>›〉]?""")
         private val signedMoney = Regex("""(?:[+−-]\s*$CURRENCY|$CURRENCY\s*[+−-])\s*($NUMBER)\s*元?""")
         private val orderAmount = Regex("""订单金额\s*[:：]?\s*$CURRENCY\s*($NUMBER)\s*元?""")
         private val notMoneyField = Regex("""^(?:时间|日期|方式|状态|成功|失败|规则|须知|说明|记录|管理)""")
@@ -74,15 +87,79 @@ internal data class ReceiptAmountEvidence(
         private val breakdown = Regex("""^(?:共减|(?:共|总)?优惠|立减|合计|总额)""")
 
         internal fun isTripHeading(block: OcrTextBlock) =
-            block.confidence in .85f..1f && tripFinished.matches(block.text.trim())
+            block.confidence in .85f..1f && (tripFinished.matches(block.text.trim()) || tripDescription(block.text) != null)
 
-        /** Select a line to re-read from the image. Digits alone never establish the currency. */
+        fun tripDescription(text: String): String? = tripSummary.matchEntire(text.trim())?.groupValues?.get(1)
+
+        fun incompleteTripHeading(blocks: List<OcrTextBlock>): OcrTextBlock? {
+            val heading = blocks.singleOrNull { it.confidence in .85f..1f &&
+                clippedTripSummary.matches(it.text.trim()) } ?: return null
+            if (tripDescription(heading.text) != null || heading.polygon.size != 4 ||
+                heading.polygon.any { !it.x.isFinite() || !it.y.isFinite() }) return null
+            return heading.takeIf { blocks.any { it.top >= heading.bottom && it.confidence in .85f..1f && fareLabel.matches(it.text.trim()) } }
+        }
+
+        /** Recovered pixels may supply missed Han glyphs, never change status text or a distance digit. */
+        fun corroboratedTripHeading(original: String, read: String?): String? {
+            val full = read?.trim()?.takeIf { tripDescription(it) != null } ?: return null
+            if (!clippedTripSummary.matches(original.trim())) return null
+            fun normalized(text: String) = text.filter { it.isLetterOrDigit() || it == '.' }
+            val before = normalized(original)
+            val after = normalized(full)
+            if (after.length - before.length !in 1..3) return null
+            var index = 0
+            for (c in after) {
+                if (index < before.length && before[index] == c) index++
+                else if (Character.UnicodeScript.of(c.code) != Character.UnicodeScript.HAN) return null
+            }
+            return full.takeIf { index == before.length }
+        }
+
+        /** An empty or fragmentary fare field can be re-detected beside its fee-detail label. */
+        fun tripFareRegion(blocks: List<OcrTextBlock>): FareRegion? {
+            val heading = blocks.singleOrNull(::isTripHeading) ?: return null
+            val label = blocks.singleOrNull { fareLabel.matches(it.text.trim()) && it.confidence in .92f..1f } ?: return null
+            if (!(heading.bottom < label.top && heading.left < label.left)) return null
+            val row = blocks.filter { it !== label && it.text.isNotBlank() &&
+                minOf(it.bottom, label.bottom) > maxOf(it.top, label.top) }.sortedBy { it.left }
+            if (row.isEmpty()) return FareRegion(heading, label, row)
+            val savings = row.singleOrNull { fareSavings.matches(it.text.trim()) && it.confidence in .85f..1f } ?: return null
+            val price = row.takeWhile { it !== savings }
+            if (price.isEmpty() || price.size > 2 || price.any { it.confidence !in .85f..1f || it.left >= savings.left }) return null
+            val printed = price.joinToString("") { it.text.trim() }
+            if (!unsignedNumber.matches(printed) && !fareAmount.matches(printed)) return null
+            val tail = row.drop(price.size + 1)
+            // An isolated dropdown mark at the end of the discount can look like a dash.
+            // Permit a second look only in that position. A second price or currency blocks recovery.
+            if (tail.isNotEmpty()) {
+                val icon = tail.singleOrNull() ?: return null
+                if (icon.confidence !in 0f..<.65f || icon.text.trim() !in setOf("-", "▾", "▴", "▲", "▼") ||
+                    icon.left < savings.right - (icon.right - icon.left) / 2 || icon.right > label.left) return null
+            } else if (fareAmount.matches(printed)) return null
+            val amount = money.matchEntire(printed)?.let { minor(it.groupValues[1]) } ?: return null
+            return FareRegion(heading, label, row, amount, savings.text.trim().trimEnd('▾', '▴', '▲', '▼').trim())
+        }
+
+        fun confirmsFareCrop(blocks: List<OcrTextBlock>, region: FareRegion, recovered: List<OcrTextBlock>): Boolean {
+            if (recovered.size !in 1..3 || recovered.any { it.confidence !in .92f..1f }) return false
+            val evidence = read(blocks.filterNot { it in region.previous || it.text.isBlank() } + recovered)
+            if (evidence.source != Source.TRIP_FARE || evidence.summary.toSet() != (recovered + region.label).toSet()) return false
+            if (region.amountMinor == null) return true
+            val text = recovered.sortedBy { it.left }.joinToString("") { it.text.trim() }.trimEnd('▾', '▴', '▲', '▼').trim()
+            return evidence.minor == region.amountMinor && region.savings != null && text.endsWith(region.savings)
+        }
+
         fun incompleteTripFare(blocks: List<OcrTextBlock>): OcrTextBlock? {
             val heading = blocks.singleOrNull(::isTripHeading) ?: return null
             val label = blocks.singleOrNull { it.top >= heading.bottom && it.confidence in .85f..1f &&
                 fareLabel.matches(it.text.trim()) } ?: return null
             val line = blocks.filter { it.text.isNotBlank() && minOf(it.bottom, label.bottom) > maxOf(it.top, label.top) }
-            val number = line.singleOrNull { it != label } ?: return null
+            val number = line.singleOrNull { unsignedNumber.matches(it.text.trim()) } ?: return null
+            val tail = line.filter { it != number && it != label }
+            if (tail.isNotEmpty() && tail.singleOrNull()?.let {
+                    it.confidence in .85f..1f && fareSavings.matches(it.text.trim()) && it.left >= number.right &&
+                        it.right <= label.left
+                } != true) return null
             return number.takeIf { it.confidence in .85f..1f && unsignedNumber.matches(it.text.trim()) &&
                 PaymentScreenshotParser.sameRow(it, label) }
         }
@@ -91,16 +168,20 @@ internal data class ReceiptAmountEvidence(
             val excluded = promotions.toMutableSet()
             val body = blocks.filterNot { it in promotions }
             val checkout = ReceiptTenderBreakdown.read(body)
+            val invoice = ReceiptTenderBreakdown.customerInvoice(body)
             val rows = wrappedTotals(visualRows(body))
             val contextual = summaryRows(body, rows)
             val fields = contextual.fields.toMutableList()
+            invoice?.netMinor?.let { fields += Field(it, Direction.EXPENSE, Source.CUSTOMER_RECEIPT, Row(invoice.row.toList())) }
+            if (invoice != null) excluded += invoice.row
             contextual.consumed.forEach { excluded += it.blocks }
             val summaries = mutableListOf<Pair<Row, Long?>>()
             val tenders = mutableListOf<Pair<Row, Long?>>()
             val headings = rows.flatMap { it.blocks }.filter { it.confidence in .85f..1f && it.text.trim() in success }
-            var damaged = contextual.damaged
+            var damaged = contextual.damaged || (invoice != null && invoice.netMinor == null)
             for ((index, row) in rows.withIndex()) {
                 if (row in contextual.consumed) continue
+                if (invoice != null && row.blocks.all { it in invoice.row }) continue
                 if (checkout != null && row.blocks.any { it in checkout.row }) {
                     excluded += row.blocks
                     continue
@@ -205,8 +286,18 @@ internal data class ReceiptAmountEvidence(
             }
             val primary = fields.firstOrNull { it.source == Source.PAID || it.source == Source.RECEIVED } ?: fields.firstOrNull()
             val resolved = primary.takeIf { resolution == Resolution.UNIQUE }
-            val source = if (checkout != null && resolved != null) Source.TENDER_BREAKDOWN else resolved?.source
-            return ReceiptAmountEvidence(resolution, resolved?.minor, resolved?.direction?.takeIf { source != Source.TENDER_BREAKDOWN }, source,
+            val source = when {
+                resolved == null -> null
+                invoice != null || checkout != null && ReceiptTenderBreakdown.hasItemTable(body) -> Source.CUSTOMER_RECEIPT
+                checkout != null -> Source.TENDER_BREAKDOWN
+                else -> resolved.source
+            }
+            val direction = when (source) {
+                Source.CUSTOMER_RECEIPT -> Direction.EXPENSE
+                Source.TENDER_BREAKDOWN -> null
+                else -> resolved?.direction
+            }
+            return ReceiptAmountEvidence(resolution, resolved?.minor, direction, source,
                 primary?.row?.blocks.orEmpty(), excluded, fields.any { it.isTotal },
                 fields.mapNotNull { it.sign }.toSet() + signedHeadlines.mapNotNull { it.second })
         }
@@ -314,23 +405,28 @@ internal data class ReceiptAmountEvidence(
 
         private fun visualRows(blocks: List<OcrTextBlock>): List<Row> {
             val grouped = mutableListOf<MutableList<OcrTextBlock>>()
+            val trip = blocks.singleOrNull(::isTripHeading)
             for (block in blocks.sortedBy { (it.top + it.bottom) / 2 }) {
                 val last = grouped.lastOrNull()
                 if (last != null && last.all { PaymentScreenshotParser.sameRow(it, block) || PaymentScreenshotParser.sameRow(block, it) ||
-                        overlapsYuanSuffix(it, block) || overlapsYuanSuffix(block, it) }) {
+                        overlapsAmountSuffix(it, block, trip) || overlapsAmountSuffix(block, it, trip) }) {
                     last += block
                 } else grouped += mutableListOf(block)
             }
             return grouped.map { Row(it.sortedBy { b -> b.left }) }
         }
 
-        // A large digit box can include the left edge of a smaller, baseline-aligned 元.
-        private fun overlapsYuanSuffix(number: OcrTextBlock, unit: OcrTextBlock): Boolean {
-            if (unit.text.trim() != "元" || !unsignedNumber.matches(number.text.trim())) return false
-            val height = unit.bottom - unit.top
-            val overlap = minOf(number.bottom, unit.bottom) - maxOf(number.top, unit.top)
-            return number.left < unit.left && unit.left < number.right && number.right < unit.right &&
-                height > 0 && height <= number.bottom - number.top && overlap >= height * .75f
+        // The detector pads large digits into smaller text printed on the same baseline.
+        private fun overlapsAmountSuffix(number: OcrTextBlock, suffix: OcrTextBlock, trip: OcrTextBlock?): Boolean {
+            val height = minOf(suffix.bottom - suffix.top, number.bottom - number.top)
+            val overlap = minOf(number.bottom, suffix.bottom) - maxOf(number.top, suffix.top)
+            if (!(number.left < suffix.left && suffix.left < number.right && number.right < suffix.right &&
+                    height > 0 && overlap >= height * .75f)) return false
+            val text = number.text.trim()
+            if (suffix.text.trim() == "元") return unsignedNumber.matches(text) && suffix.bottom - suffix.top <= number.bottom - number.top
+            return trip != null && trip.bottom <= number.top && (text == "元" || fareAmount.matches(text)) &&
+                fareSavings.matches(suffix.text.trim()) &&
+                number.right - suffix.left <= minOf(number.right - number.left, suffix.right - suffix.left) * .4f
         }
     }
 }

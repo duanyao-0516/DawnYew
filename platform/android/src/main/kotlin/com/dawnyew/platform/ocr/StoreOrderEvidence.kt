@@ -53,6 +53,8 @@ internal object StoreOrderEvidence {
     private val label = Regex("""^支付方式\s*[:：]?\s*""")
     private val branchTitle = Regex("""[\p{IsHan}A-Za-z0-9·]{2,28}[ \u3000]*[（(][\p{IsHan}A-Za-z0-9·]{1,28}店[）)]""")
     private val diningName = Regex("""(?:拉面|面馆|面店|餐厅|餐饮|餐馆|饭店|火锅|火锅店|咖啡馆|奶茶店|烤肉|寿司)$""")
+    private val diningLabels = setOf("桌台名称", "取餐号", "用餐方式", "餐品信息")
+    private val tableNumber = Regex("""[A-Za-z]{0,3}\d{1,4}(?:号?桌)?""")
 
     private fun hasTitle(blocks: List<OcrTextBlock>) = blocks.any { it.confidence in .85f..1f && title.matches(it.text.trim()) }
     /** A narrowly identified order can suggest a clearer capture without making any field trusted. */
@@ -79,9 +81,15 @@ internal object StoreOrderEvidence {
             blocks.none { label.containsMatchIn(it.text.trim()) || total.matches(it.text.trim()) }) return null
         val amount = evidence.minor.takeIf { evidence.source == ReceiptAmountEvidence.Source.ORDER_TENDER }
         // An unlabelled store heading alone may have lost its first glyph in full-page OCR.
-        val merchant = merchantTitle(blocks)?.takeIf { it.reread }
-        val dining = merchant != null && diningName.containsMatchIn(merchant.text.substringBefore('（').substringBefore('(')) &&
-            blocks.any { it.confidence in .85f..1f && it.text.trim() in setOf("桌台名称", "取餐号", "用餐方式", "餐品信息") }
+        val heading = merchantTitle(blocks)
+        val merchant = heading?.takeIf { it.reread }
+        val dining = heading != null && diningName.containsMatchIn(heading.text.substringBefore('（').substringBefore('(').trimEnd()) &&
+            blocks.any { label -> label.confidence in .85f..1f && label.text.trim() in diningLabels &&
+                (merchant != null || label.text.trim() == "桌台名称" && blocks.any { value ->
+                    value.confidence in .85f..1f && tableNumber.matches(value.text.trim()) &&
+                        PaymentScreenshotParser.sameRow(label, value)
+                })
+            }
         return Order(amount, merchant, dining)
     }
 }

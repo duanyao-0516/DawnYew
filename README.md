@@ -78,3 +78,18 @@ OCR 模型和自建无遥测 ORT/OpenCV AAR 随工程提供。来源、哈希、
 [实现计划](docs/superpowers/plans/2026-10-18-dawnyew-android-implementation.md)记录范围；[技术方案](docs/superpowers/specs/2026-10-18-dawnyew-technical-design.md)记录账务和协议。Debug 工具与造数验证见 [测试数据工具记录](docs/implementation/2026-10-18-debug-tools-verification.md)。更多工具及人工校准流程见 [小工具验证记录](docs/implementation/2026-10-18-more-tools-verification.md)。首页与导航调整见 [构建与交叉检查记录](docs/implementation/2026-10-18-home-dashboard-verification.md)。此前实际操作证据见 [最终设备验收报告](docs/implementation/2026-10-18-device-acceptance.md)与[人工验收清单](docs/implementation/manual-acceptance-checklist.md)。
 
 应用锁保护入口，不等于数据库本身加密。卸载会删除本机数据；请自行保存并验证导出的备份。加密备份口令不保存，遗失无法恢复。OCR 输出必须核对，设备上的合成样例通过不代表真实支付截图准确率已经验收。
+
+## 截图识别回归
+
+本机语料保存在 `.local/ocr-corpus/`。其中 `images/` 存原图，`manifest.json` 记录每张图的 SHA-256、来源分组和独立核对的预期字段。金额按分填写，无法判断的金额或方向用 JSON 的 `null` 表示。新图可以这样登记：
+
+```sh
+./dev.sh test-ocr --add /path/to/receipt.png --id ride-with-discount \
+  --expect '{"amountMinor":1340,"direction":"EXPENSE","autoBookEligible":false}'
+./dev.sh test-ocr --validate-only
+./dev.sh test-ocr
+```
+
+连接一个 Android 真机或启动模拟器即可运行。有多个设备时用 `--serial` 指定。程序构建独立测试 APK，在设备上对每张图解码、执行离线 OCR 并运行账单解析。默认每张运行三次，第二次反向遍历。任何一轮字段不符、图片缺失或推理中断，命令都会返回失败。终端会打印本次私有报告目录，`summary.json` 列出每轮通过数、失败样本和字段差异。旧的按文件名核对金额字符的入口仍可用 `--input-dir` 运行。
+
+换开发机时，把整份私有语料目录一并迁移。测试程序只操作独立测试应用，运行完成后清理设备上的临时样本。

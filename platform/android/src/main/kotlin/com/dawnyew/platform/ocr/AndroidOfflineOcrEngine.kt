@@ -81,6 +81,7 @@ class AndroidOfflineOcrEngine private constructor(context: Context) {
             StoreTitleRow.recover(activeEngine, bitmap, blocks)
             ReceiptBranchRow.recover(activeEngine, bitmap, blocks)
             CaptureTiming.mark("DY.storeReadEnd")
+            rereadTripHeading(activeEngine, bitmap, blocks)
             rereadTripFare(activeEngine, bitmap, blocks)
             PaymentTenderRow.recover(activeEngine, bitmap, blocks)
             OcrResult(blocks, ENGINE_VERSION)
@@ -95,17 +96,69 @@ class AndroidOfflineOcrEngine private constructor(context: Context) {
         }
     }
 
+    private suspend fun rereadTripHeading(engine: PaddleOCR, image: Bitmap, blocks: MutableList<OcrTextBlock>) {
+        val heading = ReceiptAmountEvidence.incompleteTripHeading(blocks) ?: return
+        val height = heading.polygon.maxOf { it.y } - heading.polygon.minOf { it.y }
+        if (height !in 8f..110f) return
+        suspend fun recover(left: Float, stretch: Float): String? {
+            val line = readOcrLine(engine, image, heading, height, leftMargin = left, verticalMargin = .28f,
+                zoom = 1f, rightMargin = .3f, horizontalStretch = stretch)
+            return ReceiptAmountEvidence.corroboratedTripHeading(heading.text, line)
+        }
+        // The wide route heading can lose different glyphs after gallery downscaling. A tighter
+        // horizontal scale gives the recognizer another view of the entire line.
+        val verified = recover(.5f, .75f) ?: recover(.6f, .6f) ?: return
+        blocks[blocks.indexOf(heading)] = heading.copy(text = verified, reread = true)
+    }
+
     private suspend fun rereadTripFare(engine: PaddleOCR, image: Bitmap, blocks: MutableList<OcrTextBlock>) {
-        val fare = ReceiptAmountEvidence.incompleteTripFare(blocks) ?: return
+        val fare = ReceiptAmountEvidence.incompleteTripFare(blocks) ?: return recoverFareRow(engine, image, blocks)
         val h = fare.polygon.maxOf { it.y } - fare.polygon.minOf { it.y }
         if (h !in 8f..140f) return
         // The small baseline-aligned unit can be missed by full-page detection. Require the
         // original digits and an explicit yuan glyph in the same local reading.
         val line = readOcrLine(engine, image, fare, h, leftMargin = .10f, verticalMargin = .09f,
-            zoom = 1.45f, rightMargin = .55f, allowSmallYuanSuffix = true) ?: return
+            zoom = 1.45f, rightMargin = .55f, allowSmallYuanSuffix = true) ?: return recoverFareRow(engine, image, blocks)
         val verified = line.filterNot(Char::isWhitespace)
         if (verified == fare.text.trim() + "元") {
             blocks[blocks.indexOf(fare)] = fare.copy(text = verified, reread = true)
+        } else recoverFareRow(engine, image, blocks)
+    }
+
+    /** Full-page detection can lose a large fare and its small unit together at gallery scale. */
+    private suspend fun recoverFareRow(engine: PaddleOCR, image: Bitmap, blocks: MutableList<OcrTextBlock>) {
+        val region = ReceiptAmountEvidence.tripFareRegion(blocks) ?: return
+        val (heading, label) = region
+        val top = label.polygon.minOf { it.y }
+        val bottom = label.polygon.maxOf { it.y }
+        val h = bottom - top
+        if (h !in 8f..64f) return
+        val x = floor(heading.polygon.minOf { it.x } - h).toInt().coerceAtLeast(0)
+        val right = ceil(label.polygon.minOf { it.x }).toInt().coerceAtMost(image.width)
+        if (right - x !in 24..1100) return
+        suspend fun detect(padAbove: Float, padBelow: Float): List<OcrTextBlock> {
+            currentCoroutineContext().ensureActive()
+            val y = floor(top - h * padAbove).toInt().coerceAtLeast(0)
+            val end = ceil(bottom + h * padBelow).toInt().coerceAtMost(image.height)
+            if (end - y !in 12..240) return emptyList()
+            val crop = Bitmap.createBitmap(image, x, y, right - x, end - y)
+            return try {
+                engine.recognize(crop).results.map { block ->
+                    OcrTextBlock(block.text, block.confidence, block.box.points.map { OcrPoint(it.x + x, it.y + y) }, reread = true)
+                }.sortedBy { block -> block.polygon.minOf { it.x } }
+            } catch (_: com.paddle.ocr.model.OCRError) {
+                emptyList()
+            } finally {
+                if (crop !== image) crop.recycle()
+            }
+        }
+        val first = detect(2.5f, .65f)
+        if (!ReceiptAmountEvidence.confirmsFareCrop(blocks, region, first)) return
+        val second = detect(2.3f, .63f)
+        if (ReceiptAmountEvidence.confirmsFareCrop(blocks, region, second) &&
+            first.map { it.text.trim() } == second.map { it.text.trim() }) {
+            blocks.removeAll(region.previous.toSet())
+            blocks.addAll(first)
         }
     }
 
@@ -209,7 +262,7 @@ class AndroidOfflineOcrEngine private constructor(context: Context) {
     }
 
     companion object {
-        const val ENGINE_VERSION = "ppocr-v5-mobile/ort-1.31.0-cpu-no-telemetry/bgr-8"
+        const val ENGINE_VERSION = "ppocr-v5-mobile/ort-1.31.0-cpu-no-telemetry/bgr-9"
         private val missingMonth = Regex("""20\d{2}年\d{2,4}日?\d{2}:\d{2}:\d{2}""")
         private val explicitMonth = Regex("""20\d{2}年\d{1,2}月\d{1,2}日\d{2}:\d{2}:\d{2}""")
         private fun compactDate(value: String) = value.filterNot(Char::isWhitespace).replace('：', ':')

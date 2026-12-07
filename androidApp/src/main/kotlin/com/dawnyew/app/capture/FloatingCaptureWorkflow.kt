@@ -172,6 +172,7 @@ internal class FloatingCaptureWorkflow(private val app: DawnYewApplication, priv
                 occurrence = review.draft.occurrence, note = noteWithDefaults(review),
                 ledgerId = review.ledgerId, categoryId = review.categoryId,
                 duplicateReviewVersion = review.acknowledgedDuplicate?.takeIf { submission == FloatingCaptureSubmission.PANEL }?.contentVersion,
+                refundParentId = review.refundParentId,
             )
             val repository = app.repository.inGeneration(lease.databaseEpoch)
             val checked = repository.snapshot()
@@ -182,7 +183,7 @@ internal class FloatingCaptureWorkflow(private val app: DawnYewApplication, priv
                 leases.remove(review.requestId)
                 throw FloatingDeferredReviewOffered()
             }
-            val duplicate = checked.floatingDuplicate(request.fingerprint, request.amountMinor, review.draft.occurrence)
+            val duplicate = checked.floatingDuplicate(request.fingerprint, request.amountMinor, review.draft.occurrence, review.refundParentId)
             if (!review.hasCurrentFiling(checked) || !review.permitsDuplicate(submission, duplicate)) throw FloatingCaptureRecheck(review.forRecheck(checked, duplicate))
             check(app.session.authorized && app.session.epoch == sessionEpoch) { "账本授权已变化，请重新截屏" }
             val expectedVersion = review.expectedVersion(submission, checked.contentVersion)
@@ -238,7 +239,7 @@ internal class FloatingCaptureWorkflow(private val app: DawnYewApplication, priv
     }
 
     private fun noteWithDefaults(review: FloatingCaptureReview): String {
-        if (review.draft.note.isNotBlank()) return review.draft.note
+        if (review.draft.note.isNotBlank() || review.refundParentId != null) return review.draft.note
         val decisions = buildList {
             if (review.ledgerId == review.defaultLedgerId) review.ledgers.firstOrNull { it.id == review.ledgerId }?.let { add("默认账本：${it.name}") }
             if (review.categoryId != null && review.categoryId == review.defaultCategoryId)

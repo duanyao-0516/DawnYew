@@ -50,11 +50,13 @@ internal object CaptureNotifications {
         val deferred = result?.deferred
         val matching = result?.reviewLedgerId != null
         val title = when {
+            result?.draft?.isRefund == true -> "退款待核对"
             deferred != null -> "订单尚未扣款"
             matching -> "实际扣款待核对"
             else -> "截图已准备好"
         }
         val body = when {
+            result?.draft?.isRefund == true -> "点击核对退款，可关联原支出或记为收入"
             deferred != null -> deferred.expectedMinor?.takeIf { (context.applicationContext as? com.dawnyew.app.DawnYewApplication)?.session?.lockEnabled == false }?.let { "预计 ¥${com.dawnyew.core.Money.format(it)}，可跟踪订单并设置到期提醒" }
                 ?: "请核对预计扣款金额，选择是否跟踪订单"
             matching -> "请选择对应的待扣订单，或确认为另一笔消费"

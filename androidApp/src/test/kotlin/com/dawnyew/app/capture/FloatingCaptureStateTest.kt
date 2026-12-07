@@ -322,6 +322,34 @@ class FloatingCaptureStateTest {
         assertEquals(listOf(0..3, 5..6, 8..9, 17..18), displayed.generatedRangesFor(draft.occurrence))
     }
 
+    @Test fun refundOpensForManualChoiceAndRechecksTheChosenExpenseBeforeWriting() {
+        val time = "2026-12-07T09:00:00"
+        val state = LedgerState("dataset", ledgers = listOf(Ledger("l", "日常")),
+            categories = listOf(Category("food", "l", Direction.EXPENSE, "餐饮"), Category("in", "l", Direction.INCOME, "其他收入")),
+            entries = listOf(Entry("payment", "l", EntryKind.EXPENSE, 10, "food", time, note = "早餐",
+                createdAt = time, updatedAt = time, creationOperationId = "paid")))
+        val draft = CaptureDraftUi(direction = Direction.INCOME, isRefund = true, amount = "0.10", occurrence = time,
+            autoBookEligible = true)
+        val review = state.floatingReview(draft, "request", time, 120000)
+        assertNull(review.refundParentId)
+        assertFalse(review.quickConfirmAllowed)
+        assertFalse(review.autoBookAllowed)
+        assertEquals("payment", review.refundExpenses.single().expense.id)
+        assertEquals("payment", review.duplicateExpenseId)
+        assertIs<FloatingCaptureDuplicate.SameDayAmount>(review.duplicate)
+        assertNull(state.floatingDuplicate(null, 10, time, excludingExpenseId = "payment"))
+        val linked = review.copy(refundParentId = "payment")
+        assertTrue(linked.hasCurrentFiling(state))
+        assertFalse(linked.matchesNotification(review))
+        val changed = state.copy(contentVersion = 2, entries = emptyList())
+        assertFalse(linked.hasCurrentFiling(changed))
+        val retry = linked.forRecheck(changed, null)
+        assertEquals("payment", retry.refundParentId)
+        assertTrue(retry.refundExpenses.isEmpty())
+        assertFalse(retry.hasCurrentFiling(changed))
+        assertTrue(retry.copy(refundParentId = null).hasCurrentFiling(changed))
+    }
+
     @Test fun receiptCategoryReachesTheSelectedLedgerAndQuickActionWithoutWideningAutomaticBooking() {
         val dir = Direction.EXPENSE
         val state = LedgerState("dataset", ledgers = listOf(Ledger("work", "工作"), Ledger("home", "日常")),

@@ -156,6 +156,38 @@ class CaptureBookingCoordinatorTest {
         assertEquals(1, repository.state.value!!.entries.size)
     }
 
+    @Test fun aFullRefundCanLinkToTodaysPaymentAndUndoWithoutRefundingTwice() = runTest {
+        val repository = Repository()
+        val book = CaptureBookingCoordinator(repository)
+        val dataset = repository.snapshot().datasetId
+        val payment = book.record(request(), dataset)
+        val refund = request().copy(direction = Direction.INCOME, fingerprint = "b".repeat(64), refundParentId = payment.entryId)
+        val outcome = book.record(refund, dataset)
+        assertEquals(Direction.INCOME, outcome.direction)
+        val entry = repository.snapshot().entries.single { it.kind == EntryKind.REFUND }
+        assertEquals(payment.entryId, entry.parentExpenseId)
+        assertEquals(outcome, book.record(refund, dataset))
+        val repeated = book.record(refund.copy(operationId = env.id(), refundParentId = null), dataset)
+        assertFalse(repeated.created)
+        assertEquals(entry.id, repeated.entryId)
+        assertTrue(book.undo(dataset, entry.id, refund.operationId, entry.revision, env.id()))
+        assertEquals(listOf(payment.entryId), repository.snapshot().entries.filter { it.active }.map { it.id })
+    }
+
+    @Test fun aRefundBookedAsIncomeCannotBeBookedAgainAgainstAnExpense() = runTest {
+        val repository = Repository()
+        val book = CaptureBookingCoordinator(repository)
+        val dataset = repository.snapshot().datasetId
+        val payment = book.record(request(), dataset)
+        val refund = request().copy(direction = Direction.INCOME, amountMinor = 10, fingerprint = "b".repeat(64))
+        val standalone = book.record(refund, dataset)
+        assertEquals(EntryKind.INCOME, repository.snapshot().entries.single { it.id == standalone.entryId }.kind)
+        assertFailsWith<DomainException> {
+            book.record(refund.copy(operationId = env.id(), refundParentId = payment.entryId), dataset)
+        }
+        assertEquals(2, repository.snapshot().entries.size)
+    }
+
     @Test fun lockAndDifferentDatasetPreventMutation() = runTest {
         val repository = Repository()
         val coordinator = CaptureBookingCoordinator(repository)

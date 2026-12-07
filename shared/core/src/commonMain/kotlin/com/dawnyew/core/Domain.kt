@@ -85,6 +85,7 @@ class DomainEngine(private val env: DomainEnvironment) {
         when (command) {
             is Command.RecordCapture -> requireCaptureDataset(original, command.datasetId)
             is Command.SaveEntry -> command.captureDatasetId?.let { requireCaptureDataset(original, it) } ?: Unit
+            is Command.AddRefund -> command.capture?.let { requireCaptureDataset(original, it.datasetId) } ?: Unit
             is Command.Deferred -> if (command.datasetId != original.datasetId) conflict("订单所属数据集已切换")
             is Command.WithDeferredSettlement -> validateDeferredBooking(original, command)
             is Command.Notification -> if (command.datasetId != original.datasetId) conflict("通知所属数据集已切换")
@@ -96,7 +97,8 @@ class DomainEngine(private val env: DomainEnvironment) {
         val omitReviewVersion = command is Command.SaveEntry && command.duplicateReviewVersion == null ||
             command is Command.RecordCapture && command.duplicateReviewVersion == null
         val payloadFields = encoded.jsonObject.filterKeys { name ->
-            !(legacyEntryCommand && name in setOf("details", "tagIds") || omitReviewVersion && name == "duplicateReviewVersion" || command is Command.SaveEntry && command.captureDatasetId == null && name == "captureDatasetId")
+            !(legacyEntryCommand && name in setOf("details", "tagIds") || omitReviewVersion && name == "duplicateReviewVersion" ||
+                command is Command.SaveEntry && command.captureDatasetId == null && name == "captureDatasetId")
         }
         val payload = Sha256.hex(JsonObject(payloadFields).toString().encodeToByteArray())
         original.receipts.firstOrNull { it.operationId == operationId }?.let {
@@ -218,13 +220,28 @@ class DomainEngine(private val env: DomainEnvironment) {
                 updateEntries(listOf(e)+active.map { it.copy(ledgerId=e.ledgerId,categoryId=e.categoryId,revision=Money.add(it.revision,1),updatedAt=now) }); state=updateEntryAssociations(state,e.id,command.details,command.tagIds);resultIds=listOf(e.id)
             }
             is Command.AddRefund -> {
+                command.capture?.let { source ->
+                    validateDigest(source.fingerprint)
+                    if (source.engineVersion.isBlank()) invalid("识别引擎版本无效")
+                    state.entries.firstOrNull { it.captureFingerprint == source.fingerprint }?.let {
+                        if (it.kind != EntryKind.REFUND || it.parentExpenseId != command.expenseId) conflict("该截图已用于其他账单，请核对原记录")
+                        return Mutation(state, listOf(it.id))
+                    }
+                    requireCaptureDuplicateReview(state, command.amountMinor, command.occurrence, source.duplicateReviewVersion, command.expenseId)
+                }
                 val parent=activeEntry(command.expenseId)
                 if (parent.kind!=EntryKind.EXPENSE) invalid("仅支出可以退款")
                 Money.requireValid(command.amountMinor); occurrence(command.occurrence); note(command.note)
                 if (command.occurrence<parent.occurrence) invalid("退款不能早于原支出")
                 if (Money.add(refundSum(parent.id),command.amountMinor)>parent.amountMinor) invalid("累计退款不能超过原支出")
-                val r=Entry(env.id(),parent.ledgerId,EntryKind.REFUND,command.amountMinor,parent.categoryId,command.occurrence,command.note,parent.id,createdAt=now,updatedAt=now,creationOperationId=operationId)
-                updateEntries(listOf(r));state=updateEntryAssociations(state,r.id,command.details,command.tagIds);resultIds=listOf(r.id)
+                val r=Entry(env.id(),parent.ledgerId,EntryKind.REFUND,command.amountMinor,parent.categoryId,command.occurrence,command.note,parent.id,createdAt=now,updatedAt=now,creationOperationId=operationId,
+                    originKind=if (command.capture == null) OriginKind.MANUAL else OriginKind.OCR,
+                    captureFingerprint=command.capture?.fingerprint, captureEngineVersion=command.capture?.engineVersion)
+                val details = command.details ?: command.capture?.let {
+                    val originalAccount = state.entryDetails.firstOrNull { it.entryId == parent.id }?.accountId
+                    EntryDetails(r.id, accountId = state.captureAccount(parent.ledgerId, r.occurrence, originalAccount))
+                }
+                updateEntries(listOf(r));state=updateEntryAssociations(state,r.id,details,command.tagIds);resultIds=listOf(r.id)
             }
             is Command.MoveEntry -> {
                 val e=activeEntry(command.id);if(e.kind==EntryKind.REFUND) invalid("退款请随原支出移动")
@@ -281,6 +298,7 @@ fun stableCommandType(command: Command): String = when (command) {
     is Command.WithDeferredSettlement -> stableCommandType(command.booking)
     is Command.Notification -> "Notification"
     is Command.RecordCapture -> "RecordCapture"
+    is Command.AddRefund -> "AddRefund"
     is Command.UndoCapture -> "UndoCapture"
     else -> command::class.simpleName ?: "Command"
 }

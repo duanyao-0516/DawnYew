@@ -54,7 +54,7 @@ internal object FloatingReviewNotification {
         if (remaining <= 0 || importance(context) == NotificationManager.IMPORTANCE_NONE) return
         val manager = context.getSystemService(NotificationManager::class.java)
         val amount = runCatching { Money.format(Money.parse(review.draft.amount)) }.getOrNull()
-        val direction = when (review.draft.direction) {
+        val direction = if (review.draft.isRefund) "退款" else when (review.draft.direction) {
             Direction.EXPENSE -> "支出"
             Direction.INCOME -> "收入"
             null -> null

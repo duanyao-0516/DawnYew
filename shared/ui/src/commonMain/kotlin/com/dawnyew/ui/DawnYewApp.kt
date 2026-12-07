@@ -119,7 +119,18 @@ import kotlinx.coroutines.delay
         }
         SideEffect {onBackHandlerChanged(if(!primary || financeNavigation.id!=null) ({requestBack()}) else null)}
         DisposableEffect(Unit) {onDispose {onBackHandlerChanged(null)}}
-        LaunchedEffect(captureDraft,s?.datasetId) {if(captureDraft!=null && s!=null) {controller.beginEditor(selectedLedger,capture=captureDraft);onCaptureConsumed()}}
+        LaunchedEffect(captureDraft,s?.datasetId) {
+            if (captureDraft != null && s != null && !captureDraft.isRefund) {
+                controller.beginEditor(selectedLedger,capture=captureDraft)
+                onCaptureConsumed()
+            }
+        }
+        if (captureDraft?.isRefund == true && s != null) {
+            RefundExpensePicker(s, captureDraft, onCaptureConsumed) { expense ->
+                controller.beginEditor(expense?.ledgerId ?: selectedLedger, refundParentId = expense?.id, capture = captureDraft)
+                onCaptureConsumed()
+            }
+        }
         LaunchedEffect(page,editor) {if(page=="记一笔" && editor==null) {controller.finance.selectTab("首页");controller.notify("未保存草稿已清除，请重新录入")}}
         LaunchedEffect(financeLedgerIds,s?.datasetId,s?.contentVersion) {if(s!=null) controller.finance.loadSnapshot(financeLedgerIds)}
         LaunchedEffect(page,statisticsScope,selectedYear,s?.datasetId,s?.contentVersion) {if(page in statisticsRoutes && s!=null) {controller.loadStatistics(statisticsScope);controller.loadYearStatistics(yearScope)}}
@@ -270,4 +281,31 @@ internal data class Confirmation(val title:String,val message:String,val action:
         if(export) OutlinedTextField(repeat,{repeat=it;error=null},label={Text("再次输入口令")},visualTransformation=PasswordVisualTransformation(),keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Password,autoCorrectEnabled=false),singleLine=true)
         error?.let {Text(it,color=MaterialTheme.colorScheme.error)}
     }},confirmButton={TextButton(onClick={if(export && (codePointCount(password) !in 12..128 || password!=repeat)) error="口令长度不符或两次输入不一致" else onConfirm(password)}) {Text(if(export) "导出" else "选择文件")}},dismissButton={TextButton(onClick=onDismiss) {Text("取消")}})
+}
+
+@Composable
+private fun RefundExpensePicker(
+    state: LedgerState, draft: CaptureDraftUi, dismiss: () -> Unit, select: (Entry?) -> Unit,
+) {
+    val expenses = remember(state.entries, state.ledgers, draft) {
+        state.refundExpenseCandidates(runCatching { Money.parse(draft.amount) }.getOrNull(), draft.occurrence, draft.merchant)
+    }
+    AlertDialog(onDismissRequest = dismiss, title = { Text("选择退款对应的原支出") }, text = {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("退款 ¥${draft.amount}　${draft.note}")
+            if (expenses.isEmpty()) Text("当前没有可关联的支出")
+            else LazyColumn(Modifier.heightIn(max = 360.dp)) {
+                items(expenses, key = { it.expense.id }) { candidate ->
+                    val entry = candidate.expense
+                    TextButton(onClick = { select(entry) }, modifier = Modifier.fillMaxWidth()) {
+                        Text(listOfNotNull(candidate.ledgerName, entry.occurrence.replace('T',' '),
+                            "¥${Money.format(entry.amountMinor)}", entry.note.takeIf { it.isNotBlank() },
+                            candidate.remainingMinor.takeIf { it < entry.amountMinor }?.let { "可退 ¥${Money.format(it)}" }
+                        ).joinToString(" · "))
+                    }
+                }
+            }
+        }
+    }, confirmButton = { TextButton(onClick = { select(null) }) { Text("不关联，记为收入") } },
+        dismissButton = { TextButton(onClick = dismiss) { Text("取消") } })
 }

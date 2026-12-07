@@ -52,12 +52,19 @@ internal fun recordCapture(original: LedgerState, command: Command.RecordCapture
         originKind = OriginKind.OCR, creationOperationId = operationId,
         captureFingerprint = command.fingerprint, captureEngineVersion = command.engineVersion)
     state = state.copy(entries = state.entries + entry)
-    val accountId = state.preferences.firstOrNull { it.key == "defaultAccountId" }?.value?.takeIf { id ->
-        state.accounts.any { it.id == id && it.ledgerId == ledger.id && !it.archived && it.openingAt <= occurrence } &&
-            state.obligations.none { it.virtualAccountId == id }
-    }
+    val accountId = state.captureAccount(ledger.id, occurrence)
     state = updateEntryAssociations(state, entry.id, EntryDetails(entry.id, accountId), emptyList())
     return Mutation(state, listOf(entry.id))
+}
+
+/** Prefer the original payment account when available, then the normal screenshot booking default. */
+fun LedgerState.captureAccount(ledgerId: String?, occurrence: String?, originalAccountId: String? = null): String? {
+    val default = preferences.firstOrNull { it.key == "defaultAccountId" }?.value
+    val at = occurrence?.takeIf(::isValidOccurrence)
+    return listOfNotNull(originalAccountId, default).firstOrNull { id ->
+        accounts.any { it.id == id && it.ledgerId == ledgerId && !it.archived && (at == null || it.openingAt <= at) } &&
+            obligations.none { it.virtualAccountId == id }
+    }
 }
 
 /** Name shown before consent and allocated inside the write if this ledger has no enabled category. */
@@ -97,8 +104,8 @@ internal fun undoCapture(state: LedgerState, command: Command.UndoCapture, env: 
         deletionGroups = state.deletionGroups + group), listOf(entry.id))
 }
 
-internal fun requireCaptureDuplicateReview(state: LedgerState, amountMinor: Long, occurrence: String, reviewedVersion: Long?) {
+internal fun requireCaptureDuplicateReview(state: LedgerState, amountMinor: Long, occurrence: String, reviewedVersion: Long?, excludingExpenseId: String? = null) {
     val day = occurrence.substringBefore('T')
-    val possibleDuplicate = state.hasCaptureAmountMatch(amountMinor, day)
+    val possibleDuplicate = state.hasCaptureAmountMatch(amountMinor, day, excludingExpenseId)
     if (possibleDuplicate && reviewedVersion != state.contentVersion) conflict("发现同日同额的账目或待核通知，请重新核对是否另一笔交易")
 }

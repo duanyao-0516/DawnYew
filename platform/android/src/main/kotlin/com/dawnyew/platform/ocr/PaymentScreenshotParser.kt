@@ -43,7 +43,7 @@ data class PaymentCaptureCandidate(
 
 /** Extracts evidence for human review. A visible number does not establish a settled payment. */
 object PaymentScreenshotParser {
-    const val VERSION = "payment-screenshot-12"
+    const val VERSION = "payment-screenshot-14"
     private const val MIN_FIELD_CONFIDENCE = 0.85f
     private const val AMOUNT_PREFIX = "(?:[+\\-−]\\s*[￥¥]?\\s*|[￥¥]\\s*[+\\-−]?\\s*)?"
     private val amount = Regex("(?<![0-9A-Za-z.,+\\-−￥¥$€£])${AMOUNT_PREFIX}((?:[1-9]\\d{0,2}(?:,\\d{3})+|0|[1-9]\\d*)\\.\\d{2})(?![0-9A-Za-z.,]|\\s*[%％])")
@@ -72,11 +72,19 @@ object PaymentScreenshotParser {
             foreignCurrency.containsMatchIn(value) && (trusted(block) || !symbolNoise.matches(value)) &&
                 !isRouteControlGlyph(block, value, receiptBlocks, money)
         }
-        val uncertain = settlement.blocksBooking
+        val refund = if (!foreign && settlement.state == ReceiptSettlementState.REFUND_OR_PARTIAL) {
+            val header = headlines.singleOrNull()?.takeIf {
+                trusted(it.block) && it.sign != Direction.EXPENSE && readings.size == 1
+            }
+            header?.let { ReceiptRefundEvidence.read(receiptBlocks, it.block) }
+        } else null
+        val uncertain = settlement.blocksBooking && refund == null
         val commercialSummary = money.source == ReceiptAmountEvidence.Source.TRIP_FARE || money.source == ReceiptAmountEvidence.Source.DELIVERY_TOTAL
-        val structured = order != null || retail != null || commercialSummary
+        val customerReceipt = money.source == ReceiptAmountEvidence.Source.CUSTOMER_RECEIPT
+        val structured = refund != null || order != null || retail != null || commercialSummary || customerReceipt
         val requiresSettlement = money.orderSummary || money.source == ReceiptAmountEvidence.Source.PAYMENT_SUMMARY
         val selected = when {
+            refund != null -> headlines.single().minor
             foreign || uncertain || requiresSettlement && !settlement.settled -> null
             money.resolution == ReceiptAmountEvidence.Resolution.UNIQUE -> money.minor
             money.resolution == ReceiptAmountEvidence.Resolution.CONFLICT -> null
@@ -88,23 +96,25 @@ object PaymentScreenshotParser {
         // A cash register reports what the merchant received. The owner of the phone
         // may be either party, so the receipt can supply a magnitude for manual review.
         val cashierReceipt = money.source == ReceiptAmountEvidence.Source.TENDER_BREAKDOWN
-        val direction = selected?.takeUnless { cashierReceipt }?.let { value ->
+        val direction = if (refund != null) Direction.INCOME else selected?.takeUnless { cashierReceipt }?.let { value ->
             buildSet {
                 settlement.direction?.let(::add)
-                money.direction?.let(::add)
+                if (!customerReceipt || settlement.direction != Direction.INCOME) money.direction?.let(::add)
                 addAll(money.printedSigns)
                 if (money.source == null) headlines.filter { it.minor == value }.mapNotNullTo(this) { it.sign }
             }.singleOrNull()
         }
         val orderTimeEligible = money.source == ReceiptAmountEvidence.Source.DELIVERY_TOTAL ||
             money.source == ReceiptAmountEvidence.Source.ORDER_TENDER && settlement.settled
-        val dates = parseDates(receiptBlocks, uncertain, orderTimeEligible && !uncertain && selected != null)
+        val dates = parseDates(receiptBlocks, uncertain, orderTimeEligible && !uncertain && selected != null, refund != null)
         val candidates = (listOfNotNull(dates?.let { CaptureTimeCandidate(it.day, it.time,
             it.source) }) +
-            ReceiptTimeEvidence.collect(blocks.filterNot { it in promotions }, gallery)).distinctBy { it.value }
-        val preferredTime = candidates.filterNot { it.source == CaptureTimeSource.GALLERY }.singleOrNull()?.takeIf { candidate ->
+            ReceiptTimeEvidence.collect(blocks.filterNot { it in promotions }, gallery, result.blocks)).distinctBy { it.value }
+        val preferredTime = candidates.filterNot {
+            it.source == CaptureTimeSource.GALLERY || refund != null && it.source == CaptureTimeSource.SCREEN
+        }.singleOrNull()?.takeIf { candidate ->
             dates != null && dates.highConfidence && candidate.date == dates.day && candidate.time != null &&
-                candidate.time == dates.time && candidate.source == dates.source
+                candidate.time == dates.time && candidate.source == dates.source && (refund == null || refund.supportsTime(candidate))
         }
         val timeWarnings = buildList {
             if (candidates.size > 1 && preferredTime == null) add("画面中有多个时间，请对照账单核对交易时间。")
@@ -123,8 +133,10 @@ object PaymentScreenshotParser {
         val messages = buildList {
             when {
                 foreign -> add("画面涉及外币，请核对实际人民币金额后填写。")
+                refund != null -> add("已识别到账退款，可关联原支出或直接记为收入。")
                 uncertain -> add("画面含未结算、退款或转账状态，请先核对实际资金变动，再填写金额与类型。")
                 selected == null -> add("未确定唯一的本次交易金额，请核对原图后填写。")
+                customerReceipt && direction == Direction.EXPENSE -> add("已按顾客支出填写，请核对小票金额与收支方向。")
                 cashierReceipt -> add("小票显示商家实收，请选择这笔账对你是支出还是收入。")
                 direction == null -> add("收支方向不明确，请对照原图选择。")
                 money.source == ReceiptAmountEvidence.Source.TRIP_FARE && settlement.state != ReceiptSettlementState.PAID -> add("已识别行程车费，请核对是否已实际扣款。")
@@ -133,7 +145,7 @@ object PaymentScreenshotParser {
             }
             addAll(timeWarnings)
         }
-        val hasBillEvidence = dates != null || money.minor != null && (!requiresSettlement || settlement.settled) ||
+        val hasBillEvidence = refund != null || dates != null || money.minor != null && (!requiresSettlement || settlement.settled) ||
             !requiresSettlement && hasBillAmount(receiptBlocks, headlines)
         val details = if (selected != null && direction == Direction.EXPENSE) when (money.source) {
             ReceiptAmountEvidence.Source.TRIP_FARE -> ReceiptDescriptions.trip(receiptBlocks)
@@ -151,14 +163,15 @@ object PaymentScreenshotParser {
                 structured -> emptyList()
                 else -> readings.map { it.minor }.distinct()
             },
-            merchant = merchant, product = details.product,
+            merchant = refund?.merchant ?: merchant, product = refund?.product ?: details.product,
             localDate = dates?.day, localTime = dates?.time, timeCandidates = candidates, preferredTime = preferredTime,
             messages = messages, direction = direction,
-            settlementState = settlement.state,
+            settlementState = if (refund != null) ReceiptSettlementState.REFUNDED else settlement.state,
             autoBookEligible = !structured && settlement.settled && direction != null && messages.isEmpty() &&
                 corroboratedReceipt(blocks, readings, selected, direction),
             hasBillEvidence = hasBillEvidence,
             categoryHint = when {
+                refund != null -> null
                 money.source == ReceiptAmountEvidence.Source.TRIP_FARE && direction == Direction.EXPENSE -> CaptureCategoryHint.TRANSPORT
                 direction == Direction.EXPENSE && ReceiptCategoryEvidence.isSnackPurchase(merchant, details.items) -> CaptureCategoryHint.SNACKS
                 retail != null -> CaptureCategoryHint.SHOPPING.takeIf { direction == Direction.EXPENSE && retail.hasShoppingDetails(receiptBlocks) }
@@ -325,7 +338,7 @@ object PaymentScreenshotParser {
         return candidates.singleOrNull()
     }
 
-    private fun nearbyBelow(label: OcrTextBlock, value: OcrTextBlock): Boolean {
+    internal fun nearbyBelow(label: OcrTextBlock, value: OcrTextBlock): Boolean {
         if (label.polygon.size != 4 || value.polygon.size != 4) return false
         if ((label.polygon + value.polygon).any { !it.x.isFinite() || !it.y.isFinite() }) return false
         val bottom = label.polygon.maxOf { it.y }
@@ -363,10 +376,10 @@ object PaymentScreenshotParser {
             LocalTime.parse(time).format(DateTimeFormatter.ISO_LOCAL_TIME), restored = true) }.getOrNull()
     }
 
-    private fun parseDates(blocks: List<OcrTextBlock>, uncertain: Boolean, completedOrder: Boolean): TransactionTime? {
+    private fun parseDates(blocks: List<OcrTextBlock>, uncertain: Boolean, completedOrder: Boolean, completedRefund: Boolean): TransactionTime? {
         val fromCreation = blocks.none { transactionTimeLabel.find(normalize(it.text))?.range?.first == 0 }
         val orderTime = completedOrder && fromCreation && blocks.none { creationTimeLabel.find(normalize(it.text))?.range?.first == 0 }
-        if (fromCreation && !orderTime && (uncertain || blocks.none {
+        if (fromCreation && !orderTime && !completedRefund && (uncertain || blocks.none {
                 val text = normalize(it.text)
                 trusted(it) && ReceiptSettlementEvidence.isReceiptCompletion(text)
             })) return null

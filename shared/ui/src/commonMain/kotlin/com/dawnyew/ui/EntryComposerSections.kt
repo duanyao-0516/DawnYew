@@ -77,8 +77,10 @@ import kotlinx.coroutines.flow.collect
     Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surface) {
         Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (draft.kind == EntryKind.REFUND) EntryComposerChip("退款", selected = true, enabled = false, filled = true, modifier = Modifier.weight(1f)) {}
-                else {
+                if (draft.kind == EntryKind.REFUND || draft.capture?.isRefund == true) {
+                    val label = if (draft.kind == EntryKind.REFUND) "退款" else "收入"
+                    EntryComposerChip(label, selected = true, enabled = false, filled = true, modifier = Modifier.weight(1f)) {}
+                } else {
                     EntryComposerChip("支出", draft.kind == EntryKind.EXPENSE, !busy, Modifier.weight(1f), filled = true) { onChange(EditorChange.Kind(EntryKind.EXPENSE)) }
                     EntryComposerChip("收入", draft.kind == EntryKind.INCOME, !busy, Modifier.weight(1f), filled = true) { onChange(EditorChange.Kind(EntryKind.INCOME)) }
                     if (ordinary) EntryComposerChip("转账", enabled = !busy, modifier = Modifier.weight(1f), filled = true, onClick = onTransfer)

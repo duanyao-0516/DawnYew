@@ -658,5 +658,6 @@ internal class FloatingCaptureOverlay(
 internal fun FloatingCaptureReview.matchesNotification(original: FloatingCaptureReview): Boolean =
     requestId == original.requestId && datasetId == original.datasetId && contentVersion == original.contentVersion &&
         ledgerId == original.ledgerId && categoryId == original.categoryId &&
+        refundParentId == original.refundParentId &&
         draft.direction == original.draft.direction && draft.amount == original.draft.amount &&
         draft.occurrence == original.draft.occurrence && draft.note == original.draft.note

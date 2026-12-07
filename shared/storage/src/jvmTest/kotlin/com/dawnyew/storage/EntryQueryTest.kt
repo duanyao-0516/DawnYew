@@ -82,6 +82,15 @@ class EntryQueryTest {
             println("DawnYew SQLite 10000 rows: first page 50=${pageMs}ms, aggregates=${statsMs}ms, cached single edit=${editMs}ms")
         }
     }
+    @Test fun originalPaymentIsExcludedOnlyFromAmountDuplicateChecks()=runBlocking {
+        fixture(1) { repo,state ->
+            val payment = state.entries.single().copy(captureFingerprint = "a".repeat(64), originKind = OriginKind.OCR)
+            repo.replace(state.copy(entries = listOf(payment)))
+            val result = repo.findCaptureDuplicates(payment.captureFingerprint, payment.amountMinor, payment.localDate, payment.id)
+            assertTrue(result.hasSameImage)
+            assertFalse(result.hasSameDayAmount)
+        }
+    }
     @Test fun captureQueriesIncludeRecycleBinWithoutReturningRows()=runBlocking {
         fixture(4) { repo,s ->
             val e=s.entries.first();val fingerprint=Sha256.hex("image".encodeToByteArray())

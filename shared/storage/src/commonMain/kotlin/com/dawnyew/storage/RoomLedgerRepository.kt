@@ -93,7 +93,7 @@ class RoomLedgerRepository(
 
     override suspend fun activitySummary(scope:ActivityScope):ActivitySummary = database.readActivitySummary(scope)
 
-    override suspend fun findCaptureDuplicates(fingerprint:String?,amountMinor:Long?,localDate:String?):CaptureDuplicateSummary = database.readCaptureDuplicates(fingerprint,amountMinor,localDate)
+    override suspend fun findCaptureDuplicates(fingerprint:String?,amountMinor:Long?,localDate:String?,excludingExpenseId:String?):CaptureDuplicateSummary = database.readCaptureDuplicates(fingerprint,amountMinor,localDate,excludingExpenseId)
 
     override suspend fun statistics(scope: QueryScope): StatisticsSnapshot = database.readStatistics(scope)
 

@@ -20,8 +20,8 @@ android {
         minSdk = 30
         targetSdk = 37
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        versionCode = 25
-        versionName = "0.1.24"
+        versionCode = 27
+        versionName = "0.1.26"
         if (xiaomiAppId != null && xiaomiReviewBusiness != null) {
             resValue("string", "xiaomi_island_app_id", xiaomiAppId)
             resValue("string", "xiaomi_island_review_business", xiaomiReviewBusiness)

@@ -11,6 +11,35 @@ import kotlin.test.*
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class ControllerStateTest {
+    @Test fun refundEditorRechecksAccountsWhenDateTimeOrLedgerChanges() = runTest {
+        val opening = "2026-10-16T13:00:00"
+        val state = data.copy(ledgers = data.ledgers + Ledger("l2","其他"),
+            accounts = listOf(Account("wallet","l1","钱包", openingAt = opening)),
+            preferences = listOf(UserPreference("defaultAccountId","wallet")))
+        val app = AppController(Repository(state), Environment(), backgroundScope)
+        runCurrent()
+        app.beginEditor("l1",capture=CaptureDraftUi("1.00","2026-10-17T12:00:00",isRefund=true))
+        assertEquals("wallet",app.editor.value?.accountId)
+        app.change(EditorChange.Date("2026-10-16"))
+        assertNull(app.editor.value?.accountId)
+        app.change(EditorChange.Ledger("l2"))
+        app.change(EditorChange.Ledger("l1"))
+        assertNull(app.editor.value?.accountId)
+        app.change(EditorChange.Account("wallet"))
+        assertNull(app.editor.value?.accountId)
+        app.change(EditorChange.Time("13:00:00"))
+        app.change(EditorChange.Account("wallet"))
+        assertEquals("wallet",app.editor.value?.accountId)
+        app.change(EditorChange.Time("12:59:59"))
+        assertNull(app.editor.value?.accountId)
+        app.beginEditor("l2", capture=CaptureDraftUi("1.00","2026-10-16T12:00:00",direction=Direction.EXPENSE))
+        app.change(EditorChange.Ledger("l1"))
+        assertEquals("wallet",app.editor.value?.accountId)
+        app.change(EditorChange.Account(null))
+        app.change(EditorChange.Account("wallet"))
+        assertEquals("wallet",app.editor.value?.accountId)
+    }
+
     private fun AppController.change(event:EditorChange)=changeEditor(editor.value!!.operationId,event)
     private val data=LedgerState("dataset",ledgers=listOf(Ledger("l1","日常")),categories=listOf(Category("c1","l1",Direction.EXPENSE,"餐饮")))
     private class Environment:DomainEnvironment {
@@ -55,7 +84,7 @@ class ControllerStateTest {
             }
             return listOf("entry")
         }
-        override suspend fun findCaptureDuplicates(fingerprint:String?,amountMinor:Long?,localDate:String?):CaptureDuplicateSummary {
+        override suspend fun findCaptureDuplicates(fingerprint:String?,amountMinor:Long?,localDate:String?,excludingExpenseId:String?):CaptureDuplicateSummary {
             duplicateCalls+=Triple(fingerprint,amountMinor,localDate)
             duplicateGate?.await()
             if(duplicateFailure) throw IllegalStateException("fixture duplicate lookup failure")

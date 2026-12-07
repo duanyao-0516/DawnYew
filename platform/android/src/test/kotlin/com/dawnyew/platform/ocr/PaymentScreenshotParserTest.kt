@@ -9,6 +9,21 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PaymentScreenshotParserTest {
+    @Test fun nestedSystemClockIsNotAnAlternativeToThePrintedTransactionTime() {
+        fun box(text: String, x: Float, y: Float, width: Float) = OcrTextBlock(text, .98f,
+            listOf(OcrPoint(x,y), OcrPoint(x+width,y), OcrPoint(x+width,y+20), OcrPoint(x,y+20)))
+        val outer = box("5G", 270f, 0f, 30f)
+        val clock = box("12:33", 15f, 70f, 55f)
+        val battery = box("", 260f, 71f, 50f)
+        val payment = box("支付时间 2026-01-01 11:15:05", 30f, 200f, 200f)
+        val times = ReceiptTimeEvidence.collect(listOf(clock, payment), emptySet(), listOf(outer, clock, battery, payment))
+        assertEquals(listOf("2026-01-01T11:15:05"), times.map { it.value })
+        val icons = battery.copy(text = "川82●", confidence = .75f)
+        assertEquals(times, ReceiptTimeEvidence.collect(listOf(clock, payment), emptySet(), listOf(outer, clock, icons, payment)))
+        val route = listOf(box("行程结束", 15f, 20f, 70f), clock, box("北站", 130f, 70f, 50f), battery)
+        assertEquals(listOf("12:33"), ReceiptTimeEvidence.collect(route, emptySet()).map { it.value })
+    }
+
     private fun input(vararg lines: String) = OcrResult(lines.mapIndexed { index, text ->
         block(text, index * 32f)
     }, "fixture")

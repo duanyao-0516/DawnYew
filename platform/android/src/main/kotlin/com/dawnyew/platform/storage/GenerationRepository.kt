@@ -321,8 +321,8 @@ class GenerationRepository internal constructor(
         override suspend fun panelStatistics(request: PanelRequest) = readInGeneration(expectedEpoch) { it.panelStatistics(request) }
         override suspend fun accountHistory(request: AccountHistoryRequest) = readInGeneration(expectedEpoch) { it.accountHistory(request) }
         override suspend fun statistics(scope: QueryScope) = readInGeneration(expectedEpoch) { it.statistics(scope) }
-        override suspend fun findCaptureDuplicates(fingerprint: String?, amountMinor: Long?, localDate: String?) =
-            readInGeneration(expectedEpoch) { it.findCaptureDuplicates(fingerprint, amountMinor, localDate) }
+        override suspend fun findCaptureDuplicates(fingerprint: String?, amountMinor: Long?, localDate: String?, excludingExpenseId: String?) =
+            readInGeneration(expectedEpoch) { it.findCaptureDuplicates(fingerprint, amountMinor, localDate, excludingExpenseId) }
         override suspend fun replace(state: LedgerState): Unit = throw DomainException(ErrorCode.UNSUPPORTED, "请通过数据集管理入口恢复数据")
         override suspend fun close() = Unit // This view owns no resources; only its owner closes generations.
     }
@@ -351,8 +351,8 @@ class GenerationRepository internal constructor(
     override suspend fun statistics(scope: QueryScope): StatisticsSnapshot = withContext(Dispatchers.IO) { mutex.withLock {
         checkAuthorized(); requireReady().statistics(scope)
     } }
-    override suspend fun findCaptureDuplicates(fingerprint: String?, amountMinor: Long?, localDate: String?): CaptureDuplicateSummary = withContext(Dispatchers.IO) { mutex.withLock {
-        checkAuthorized(); requireReady().findCaptureDuplicates(fingerprint, amountMinor, localDate)
+    override suspend fun findCaptureDuplicates(fingerprint: String?, amountMinor: Long?, localDate: String?, excludingExpenseId: String?): CaptureDuplicateSummary = withContext(Dispatchers.IO) { mutex.withLock {
+        checkAuthorized(); requireReady().findCaptureDuplicates(fingerprint, amountMinor, localDate, excludingExpenseId)
     } }
     override suspend fun snapshot(): LedgerState = withContext(Dispatchers.IO) { mutex.withLock { checkAuthorized(); requireReady().snapshot() } }
     suspend fun versionToken(): DatasetToken = withContext(Dispatchers.IO) { mutex.withLock { token() } }

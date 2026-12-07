@@ -2,11 +2,16 @@ package com.dawnyew.core
 
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerialName
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.coroutines.flow.StateFlow
 
 @Serializable enum class Direction { EXPENSE, INCOME }
 @Serializable enum class EntryKind { EXPENSE, INCOME, REFUND }
 @Serializable enum class OriginKind { MANUAL, OCR, IMPORT, NOTIFICATION }
+@Serializable data class RefundCaptureSource(
+    val datasetId: String, val fingerprint: String, val engineVersion: String, val duplicateReviewVersion: Long? = null,
+)
 @Serializable data class Ledger(val id: String, val name: String, val archived: Boolean = false, val sortOrder: Int = 0, val revision: Long = 1, val currency: String = "CNY")
 @Serializable data class Category(val id: String, val ledgerId: String, val direction: Direction, val name: String, val enabled: Boolean = true, val sortOrder: Int = 0, val revision: Long = 1)
 @Serializable data class Entry(
@@ -65,7 +70,12 @@ import kotlinx.coroutines.flow.StateFlow
     @Serializable @SerialName("UndoCapture") data class UndoCapture(
         val datasetId: String, val entryId: String, val creationOperationId: String, val expectedRevision: Long,
     ) : Command
-    @Serializable data class AddRefund(val expenseId: String, val amountMinor: Long, val occurrence: String, val note: String, val details:EntryDetails? = null, val tagIds:List<String>? = null) : Command
+    @OptIn(ExperimentalSerializationApi::class)
+    @Serializable data class AddRefund(
+        val expenseId: String, val amountMinor: Long, val occurrence: String, val note: String,
+        val details: EntryDetails? = null, val tagIds: List<String>? = null,
+        @EncodeDefault(EncodeDefault.Mode.NEVER) val capture: RefundCaptureSource? = null,
+    ) : Command
     @Serializable data class MoveEntry(val id: String, val ledgerId: String, val categoryId: String) : Command
     @Serializable data class SoftDelete(val id: String) : Command
     @Serializable data class RestoreGroup(val groupId: String) : Command
@@ -104,10 +114,10 @@ interface LedgerRepository {
     suspend fun initialize()
     suspend fun execute(command: Command, operationId: String, expectedVersion: Long? = null): List<String>
     suspend fun queryEntryPage(scope: QueryScope, cursor: EntryCursor? = null, limit: Int = 50): EntryPage = pageSnapshot(snapshot(),scope,cursor,limit)
-    suspend fun findCaptureDuplicates(fingerprint:String?,amountMinor:Long?,localDate:String?):CaptureDuplicateSummary {
+    suspend fun findCaptureDuplicates(fingerprint:String?,amountMinor:Long?,localDate:String?,excludingExpenseId:String? = null):CaptureDuplicateSummary {
         val data = snapshot()
-        val dayAmount = amountMinor != null && localDate != null && data.hasCaptureAmountMatch(amountMinor, localDate)
-        val matches=data.entries.filter { (fingerprint!=null && it.captureFingerprint==fingerprint) || (amountMinor!=null && localDate!=null && it.amountMinor==amountMinor && it.localDate==localDate) }
+        val dayAmount = amountMinor != null && localDate != null && data.hasCaptureAmountMatch(amountMinor, localDate, excludingExpenseId)
+        val matches=data.entries.filter { (fingerprint!=null && it.captureFingerprint==fingerprint) || (it.id!=excludingExpenseId && amountMinor!=null && localDate!=null && it.amountMinor==amountMinor && it.localDate==localDate) }
         return CaptureDuplicateSummary(matches.any { fingerprint!=null && it.captureFingerprint==fingerprint },dayAmount,matches.any { !it.active },data.contentVersion)
     }
     suspend fun queryActivityPage(scope:ActivityScope, cursor:ActivityCursor?=null, limit:Int=50):ActivityPage = activityPageSnapshot(snapshot(),scope,cursor,limit)

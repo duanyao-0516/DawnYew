@@ -35,6 +35,7 @@ import com.dawnyew.app.capture.FloatingCaptureRuntime
 import com.dawnyew.core.Command
 import com.dawnyew.core.DomainEngine
 import com.dawnyew.core.EntryKind
+import com.dawnyew.core.Money
 import com.dawnyew.core.LedgerState
 import com.dawnyew.core.OriginKind
 import com.dawnyew.platform.storage.GenerationRepository
@@ -744,6 +745,127 @@ class FloatingCaptureDeviceTest {
                 }.apply()
                 preferences.style = oldStyle
                 preferences.enabled = oldEnabled; FloatingCaptureRuntime.refresh(context)
+            }
+        }
+    }
+
+    /** Real gallery pixels, the system accessibility service, and independently labeled private receipt data. */
+    @Test fun galleryRefundCanBeCancelledSavedAsIncomeOrLinkedWithoutLeavingGallery() = runBlocking {
+        withRefundFixture(app) { uri, expected ->
+            val prefs = FloatingCapturePreferences(context)
+            check(!app.lockStore.enabled)
+            val oldEnabled = prefs.enabled
+            val oldStyle = prefs.style
+            val oldServices = shell("settings get secure enabled_accessibility_services")
+            val oldA11y = shell("settings get secure accessibility_enabled")
+            val component = "${context.packageName}/com.dawnyew.app.capture.FloatingCaptureAccessibilityService"
+            val others = oldServices.split(':').filter { it.isNotBlank() && it != "null" && it != component }
+            val previousAutoBook = prefs.autoBook
+            val amount = expected.getLong("amountMinor")
+            val note = listOf("merchant", "product").map { expected.getString(it) }.distinct().joinToString(" · ")
+            val time = expected.getString("preferredTime")
+            val activity = instrumentation.startActivitySync(android.content.Intent(context, MainActivity::class.java)
+                .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+            await("Unlocked isolated ledger") { app.session.authorized && app.repository.state.value != null }
+            val before = app.repository.snapshot()
+            val empty = DomainEngine(app.environment).initialState()
+            val gallery = "com.android.gallery3d"
+            fun openReview() {
+                await("Cat restored above the gallery") { ballVisible() && nodes().any { matches(it, BALL) } }
+                assertExternalForeground(gallery)
+                click(BALL)
+                await("Refund should open an overlay above the gallery", 60_000) {
+                    nodes().any { matches(it, "确认这笔退款") }
+                }
+                main {
+                    val panel = WindowInspector.getGlobalWindowViews().single { view ->
+                        view.isShown && (view.layoutParams as? WindowManager.LayoutParams)?.title == "DawnYew 记账确认"
+                    }
+                    val window = panel.layoutParams as WindowManager.LayoutParams
+                    assertEquals(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY, window.type)
+                    assertTrue(window.flags and WindowManager.LayoutParams.FLAG_SECURE != 0)
+                }
+                assertTrue(shell("dumpsys activity activities").lineSequence().any {
+                    ("topResumedActivity" in it || "ResumedActivity" in it) && "$gallery/" in it
+                }, "Refund must remain over the original app")
+                assertNotNull(revealReviewControl("recognized refund amount") {
+                    it.className == "android.widget.EditText" && it.text.toString() == Money.format(amount)
+                })
+            }
+            try {
+                // Starting instrumentation replaces the app process. Rebind the actual test service.
+                if (others.isEmpty()) shell("settings delete secure enabled_accessibility_services")
+                else shell("settings put secure enabled_accessibility_services ${others.joinToString(":")}")
+                await("Previous accessibility binding released") { !FloatingCaptureRuntime.connected.value }
+                main {
+                    prefs.autoBook = true
+                    prefs.enabled = true
+                    prefs.style = oldStyle.copy(expandBeforeCapture = false, hideWhenFullscreen = false)
+                }
+                shell("settings put secure enabled_accessibility_services ${(others + component).joinToString(":")}")
+                shell("settings put secure accessibility_enabled 1")
+                await("Global capture service bound") { FloatingCaptureRuntime.connected.value }
+
+                app.repository.replace(empty)
+                shell("am start -W -a android.intent.action.VIEW --grant-read-uri-permission -d $uri -t image/png -p $gallery")
+                await("Gallery shown with floating cat") { ballVisible() && nodes().any { it.packageName.toString() == gallery } }
+                // Gallery animates into immersive mode after showing a newly imported image.
+                SystemClock.sleep(4_000)
+
+                openReview()
+                val noParent = "不关联，记为收入"
+                assertTrue(revealReviewControl("standalone income") { matches(it, noParent) }.isChecked)
+                assertTrue(app.repository.snapshot().entries.isEmpty())
+                click("取消")
+                await("Cancel restores cat") { ballVisible() }
+                assertTrue(app.repository.snapshot().entries.isEmpty())
+
+                openReview()
+                click("确认记账")
+                await("Standalone income saved once") { ballVisible() && app.repository.state.value?.entries?.size == 1 }
+                val income = app.repository.snapshot().entries.single()
+                assertEquals(EntryKind.INCOME, income.kind)
+                assertNull(income.parentExpenseId)
+                assertEquals(OriginKind.OCR, income.originKind)
+                assertEquals(amount, income.amountMinor)
+                assertEquals(note, income.note)
+                assertEquals(time, income.occurrence)
+
+                // Replay the very same receipt as a new dataset, independent of its existing fingerprint.
+                val second = DomainEngine(app.environment).initialState()
+                app.repository.replace(second)
+                val expense = refundFixtureExpense(second, expected)
+                val operation = app.environment.id()
+                val parent = app.repository.execute(expense, operation).single()
+                app.repository.acknowledgeOperation(operation)
+                openReview()
+                val row = revealReviewControl("original payment") { it.text?.contains(expense.note) == true }
+                click(row.text.toString())
+                assertEquals(listOf(parent), app.repository.snapshot().entries.map { it.id })
+                click("确认记账")
+                await("Linked refund saved once") { ballVisible() && app.repository.state.value?.entries?.size == 2 }
+                val refund = app.repository.snapshot().entries.single { it.id != parent }
+                assertEquals(EntryKind.REFUND, refund.kind)
+                assertEquals(parent, refund.parentExpenseId)
+                assertEquals(expense.categoryId, refund.categoryId)
+                assertEquals(expense.ledgerId, refund.ledgerId)
+                assertEquals(OriginKind.OCR, refund.originKind)
+                assertEquals(amount, refund.amountMinor)
+                assertEquals(time, refund.occurrence)
+                assertEquals(note, refund.note)
+            } finally {
+                main {
+                    FloatingCaptureAccessibilityService.dismissPending()
+                    prefs.enabled = oldEnabled
+                    prefs.style = oldStyle
+                    prefs.autoBook = previousAutoBook
+                    activity.finish()
+                }
+                for ((key, value) in listOf("enabled_accessibility_services" to oldServices, "accessibility_enabled" to oldA11y)) {
+                    if (value == "null" || value.isBlank()) shell("settings delete secure $key")
+                    else shell("settings put secure $key $value")
+                }
+                app.repository.replace(before)
             }
         }
     }

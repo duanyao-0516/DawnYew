@@ -67,7 +67,9 @@ internal object ReceiptTimeEvidence {
         return setOf(day, source)
     }
 
-    fun collect(blocks: List<OcrTextBlock>, gallery: Set<OcrTextBlock>): List<CaptureTimeCandidate> {
+    fun collect(
+        blocks: List<OcrTextBlock>, gallery: Set<OcrTextBlock>, geometry: List<OcrTextBlock> = blocks,
+    ): List<CaptureTimeCandidate> {
         val labels = blocks.filter { it.confidence in .85f..1f }
         fun source(block: OcrTextBlock): CaptureTimeSource {
             val candidates = labels.filter { it === block || PaymentScreenshotParser.sameRow(it, block) }
@@ -78,15 +80,25 @@ internal object ReceiptTimeEvidence {
         }
         // A phone status bar includes a clock at the upper left and system symbols far to its right.
         // Inspect the bounds of the actual screenshot content so clocks on the route card remain selectable.
-        val positioned = blocks.filter { it.polygon.size == 4 && it.polygon.all { p -> p.x.isFinite() && p.y.isFinite() } }
+        val positioned = geometry.take(OcrResourceLimits.MAX_TEXT_BLOCKS * 2).filter { it.polygon.size == 4 && it.polygon.all { p -> p.x.isFinite() && p.y.isFinite() } }
         val right = positioned.maxOfOrNull { it.polygon.maxOf { p -> p.x } } ?: 0f
         fun isStatusClock(block: OcrTextBlock, value: String): Boolean {
             if (block.polygon.size != 4 || !statusClock.matches(value) || right <= 0f) return false
             val bottom = block.polygon.maxOf { it.y }
             val top = block.polygon.minOf { it.y }
-            return top >= 0 && top < (bottom - top) * 2 && block.polygon.maxOf { it.x } < right * .43f &&
-                (clockWithIcon.matches(value) || positioned.any { other -> other.polygon.minOf { it.x } > right * .50f &&
-                    PaymentScreenshotParser.sameRow(block, other) })
+            val height = bottom - top
+            if (top < 0 || height <= 0 || block.polygon.maxOf { it.x } >= right * .43f) return false
+            val rightCells = positioned.filter { it.polygon.minOf { p -> p.x } > right * .50f &&
+                PaymentScreenshotParser.sameRow(block, it) }
+            if (top < height * 2) return clockWithIcon.matches(value) || rightCells.isNotEmpty()
+            // A gallery may add a second system bar above the screenshot. Accept the inner
+            // clock only above readable receipt content, beside compact connectivity/battery glyphs.
+            return top < height * 4.5f && rightCells.any { cell ->
+                val glyphs = cell.text.trim()
+                val han = glyphs.count { Character.UnicodeScript.of(it.code) == Character.UnicodeScript.HAN }
+                glyphs.length <= 8 && (han == 0 || han == 1 && cell.confidence < .85f && glyphs.count(Char::isDigit) >= 2)
+            } && positioned.none { it.polygon.maxOf { p -> p.y } < top && it.confidence >= .85f &&
+                it.text.count { c -> Character.UnicodeScript.of(c.code) == Character.UnicodeScript.HAN } >= 2 }
         }
         return blocks.filter { it.confidence in .80f..1f }.flatMap { block ->
             val type = source(block)

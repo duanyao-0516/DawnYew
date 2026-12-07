@@ -7,7 +7,8 @@ import kotlinx.coroutines.flow.*
 data class AppUiState(val dataset:LedgerState?=null,val busy:Boolean=false,val message:String?=null,val savingPreference:Boolean=false)
 /** The occurrence keeps the recognized portion, from an empty value through a date, minutes or full seconds. */
 data class CaptureDraftUi(val amount:String="",val occurrence:String="",val note:String="",val warnings:List<String> = emptyList(),val supported:Boolean=true,val engineVersion:String?=null,val fingerprint:String?=null,val duplicateWarning:Boolean=false,val direction:Direction?=null,val autoBookEligible:Boolean=false,val timeCandidates:List<CaptureTimeCandidate> = emptyList(),val categoryHint:CaptureCategoryHint?=null,val timeWarnings:List<String> = emptyList(),
-    val merchant: String? = null, val preferredTime: CaptureTimeCandidate? = null, val needsTimeChoice: Boolean = false)
+    val merchant: String? = null, val preferredTime: CaptureTimeCandidate? = null, val needsTimeChoice: Boolean = false,
+    val isRefund: Boolean = false)
 data class TemplateUi(val name:String,val reason:String)
 val billTemplates = com.dawnyew.protocol.TemplateRegistry.templates.map { TemplateUi(it.name,it.reason) }
 interface PlatformActions {
@@ -181,7 +182,8 @@ class AppController(val repository:LedgerRepository,val environment:DomainEnviro
                 val available=data.categories.filter {it.ledgerId==ledgerId && it.direction==direction && it.enabled}
                 return current.categoryId?.takeIf {id->available.any {it.id==id}} ?: available.minWithOrNull(compareBy<Category> {it.sortOrder}.thenBy {it.id})?.id
             }
-            val next=when(change) {
+            val accountTime = current.occurrence.takeIf { current.capture?.isRefund == true }
+            val changed=when(change) {
                 is EditorChange.Amount -> current.copy(amount=change.value)
                 is EditorChange.Note -> current.copy(note=change.value)
                 is EditorChange.Date -> current.copy(date=change.value)
@@ -198,18 +200,17 @@ class AppController(val repository:LedgerRepository,val environment:DomainEnviro
                             capture = capture.copy(autoBookEligible = false))
                     }
                 }
-                is EditorChange.Kind -> if(current.kind==EntryKind.REFUND || change.value==EntryKind.REFUND) current else current.copy(kind=change.value,categoryId=categoryFor(current.ledgerId,change.value))
+                is EditorChange.Kind -> if(current.kind==EntryKind.REFUND || change.value==EntryKind.REFUND || current.capture?.isRefund == true) current else current.copy(kind=change.value,categoryId=categoryFor(current.ledgerId,change.value))
                 is EditorChange.Ledger -> if(current.kind==EntryKind.REFUND) current else current.copy(
                     ledgerId=change.value,categoryId=categoryFor(change.value,current.kind),
-                    accountId=current.accountId?.takeIf { data.writableAccount(it,change.value) }
-                        ?: data.preferences.find { it.key=="defaultAccountId" }?.value?.takeIf { data.writableAccount(it,change.value) },
+                    accountId=data.captureAccount(change.value,accountTime,current.accountId),
                     projectId=current.projectId?.takeIf { data.writableDimension(it,change.value,DimensionKind.PROJECT) },
                     merchantId=current.merchantId?.takeIf { data.writableDimension(it,change.value,DimensionKind.MERCHANT) },
                     tagIds=current.tagIds.filter { data.writableDimension(it,change.value,DimensionKind.TAG) }.toSet())
                 is EditorChange.Category -> if(current.kind==null || current.kind==EntryKind.REFUND) current else current.copy(categoryId=change.value)
                 is EditorChange.Confirmed -> if(current.kind==null || !current.canConfirmOccurrence || current.duplicateCheckPending || current.duplicateCheckError!=null) current else current.copy(confirmed=change.value)
                 is EditorChange.DuplicateAcknowledged -> if(current.duplicateCheckPending || current.duplicateCheckError!=null) current else current.copy(duplicateAcknowledged=change.value)
-                is EditorChange.Account -> if(change.value==null || data.writableAccount(change.value,current.ledgerId)) current.copy(accountId=change.value) else current
+                is EditorChange.Account -> if(change.value==null || data.captureAccount(current.ledgerId,accountTime,change.value)==change.value) current.copy(accountId=change.value) else current
                 is EditorChange.Recorded -> current.copy(recorded=change.value)
                 is EditorChange.ExcludedFromBudget -> if(current.kind==EntryKind.REFUND) current else current.copy(excludedFromBudget=change.value)
                 is EditorChange.Reconciled -> current.copy(reconciled=change.value)
@@ -223,6 +224,10 @@ class AppController(val repository:LedgerRepository,val environment:DomainEnviro
                         deferredOrderReviewed = true, deferredDatasetId = data.datasetId, deferredReviewVersion = data.contentVersion)
                 }
             }
+            val next = if (changed.capture?.isRefund == true && changed.occurrence != current.occurrence &&
+                changed.accountId != null && changed.hasValidOccurrence) {
+                changed.copy(accountId = data.captureAccount(changed.ledgerId, changed.occurrence, changed.accountId))
+            } else changed
             if(next==current) return@update current
             val reviewed = if (next.deferredOrderReviewed && (next.amount != current.amount || next.date != current.date ||
                 next.ledgerId != current.ledgerId || next.kind != current.kind || next.recorded != current.recorded ||
@@ -270,7 +275,7 @@ class AppController(val repository:LedgerRepository,val environment:DomainEnviro
             try {
                 val amount=runCatching {Money.parse(draft.amount)}.getOrNull()
                 val date=draft.date.takeIf {runCatching {validateOccurrence(it+"T00:00:00")}.isSuccess}
-                val duplicates=repository.findCaptureDuplicates(capture.fingerprint,amount,date)
+                val duplicates=repository.findCaptureDuplicates(capture.fingerprint,amount,date,draft.refundParentId)
                 ensureActive()
                 val messages=buildList {
                     if(duplicates.hasSameImage) add("本机已有相同图片摘要的记录，请核对是否重复记账。")
@@ -417,7 +422,8 @@ class AppController(val repository:LedgerRepository,val environment:DomainEnviro
                     val entry = (if (command is Command.WithDeferredSettlement) command.booking else command) as? Command.SaveEntry
                     if (error is DomainException && error.code == ErrorCode.CONFLICT && mutableEditor.value?.operationId == operationId) {
                         mutableEditor.update { it?.withoutDeferredChoice() }
-                        if (entry?.originKind == OriginKind.OCR) retryCaptureDuplicateCheck()
+                        if (entry?.originKind == OriginKind.OCR || command is Command.AddRefund && command.capture != null)
+                            retryCaptureDuplicateCheck()
                     }
                     notify(if(error is DomainException) error.message else "操作未完成，请重试")
                     return@launch

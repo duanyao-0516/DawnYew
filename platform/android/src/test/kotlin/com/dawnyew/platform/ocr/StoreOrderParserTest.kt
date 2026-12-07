@@ -105,6 +105,17 @@ class StoreOrderParserTest {
         }
     }
 
+    @Test fun tableAssignmentAndRestaurantHeadingSupportDiningEvenWhenTheExactNameNeedsReview() {
+        val rows = receipt.map { it.copy(reread = false) }
+        val tableNumber = reading("D12", 400, 280)
+        val matched = parse(rows + tableNumber)
+        assertEquals(CaptureCategoryHint.DINING, matched.categoryHint)
+        assertNull(matched.merchant)
+        assertNull(parse(rows + reading("D12", 440, 280)).categoryHint)
+        assertNull(parse(rows + tableNumber.copy(confidence = .61f)).categoryHint)
+        assertNull(parse(rows.map { if (it.text.contains("青园拉面")) it.copy(text = "青园书屋（花园店）") else it } + tableNumber).categoryHint)
+    }
+
     @Test fun orderReviewDoesNotInventSettlementOrMergeUnrelatedAmountsAndFields() {
         val variants = listOf(
             replace("已完成", "待支付"), replace("已完成", "已取消"),

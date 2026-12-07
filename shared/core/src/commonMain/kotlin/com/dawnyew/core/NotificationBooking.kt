@@ -99,8 +99,8 @@ fun NotificationCandidate.isPendingPayment(amountMinor: Long, localDate: String)
     status == NotificationCandidateStatus.PENDING && evidence.any { it.amountMinor == amountMinor && it.matchesDay(localDate) }
 
 /** Captures have no external movement number. All same-day/same-amount sources require manual review. */
-fun LedgerState.hasCaptureAmountMatch(amountMinor: Long, localDate: String): Boolean =
-    entries.any { it.amountMinor == amountMinor && it.localDate == localDate } ||
+fun LedgerState.hasCaptureAmountMatch(amountMinor: Long, localDate: String, excludingExpenseId: String? = null): Boolean =
+    entries.any { it.id != excludingExpenseId && it.amountMinor == amountMinor && it.localDate == localDate } ||
         transfers.any { it.amountMinor == amountMinor && it.localDate == localDate } ||
         notificationCandidates.any { it.isCaptureAmountMatch(amountMinor, localDate) }
 

@@ -103,6 +103,7 @@ internal object CaptureRecognizer {
             autoBookEligible = value.autoBookEligible && complete, timeCandidates = value.timeCandidates,
             preferredTime = value.preferredTime, needsTimeChoice = value.preferredTime == null && value.timeCandidates.isNotEmpty(),
             categoryHint = value.categoryHint, timeWarnings = value.timeWarnings + listOfNotNull(incompleteTime),
+            isRefund = value.settlementState == com.dawnyew.platform.ocr.ReceiptSettlementState.REFUNDED,
         ), value.missingBillExplanation, value.hasBillEvidence)
     }
 }

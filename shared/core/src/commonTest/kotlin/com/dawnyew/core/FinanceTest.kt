@@ -51,6 +51,24 @@ class FinanceTest {
         validateState(s)
     }
 
+    @Test fun screenshotRefundCreditsOriginalAccountAndStandaloneIncomeUsesTheDefault() {
+        val originalAccount = account("原支付卡")
+        val defaultAccount = account("默认账户")
+        cmd(Command.SetPreference("defaultAccountId",defaultAccount))
+        entry(10000,originalAccount)
+        val parent = s.entries.single()
+        val later = "2026-10-02T10:00:00"
+        cmd(Command.AddRefund(parent.id,2000,later,"退款",capture=RefundCaptureSource(s.datasetId,"a".repeat(64),"offline")))
+        cmd(Command.RecordCapture(s.datasetId,100,Direction.INCOME,later,"b".repeat(64),"offline",later))
+        val balances = FinanceQueries.calculate(s).accounts.associate { it.account.id to it.balanceMinor }
+        assertEquals(-8000L,balances[originalAccount])
+        assertEquals(100L,balances[defaultAccount])
+        val stats = Statistics.calculate(s,QueryScope())
+        assertEquals(8000L,stats.netExpense)
+        assertEquals(100L,stats.income)
+        assertEquals(2000L,stats.refunds)
+    }
+
     @Test fun refundsReadCurrentParentBudgetExclusionAndKeepOwnRecordedFlag() {
         entry(10000,null);val parent=s.entries.single()
         cmd(Command.AddRefund(parent.id,2000,"2026-10-02T10:00:00","",details=EntryDetails("",recorded=false)))

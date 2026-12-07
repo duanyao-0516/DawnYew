@@ -129,6 +129,28 @@ class CaptureDirectionTest {
         assertEquals(198L, command.amountMinor)
     }
 
+    @Test fun refundCaptureMayBeIncomeOrLinkedToAnExpenseAndBothRequireConfirmation() {
+        val expense = entry("expense", EntryKind.EXPENSE, "expense-z")
+        val state = data.copy(entries = listOf(expense))
+        val capture = CaptureDraftUi(amount = "0.10", occurrence = now, direction = Direction.INCOME, isRefund = true,
+            fingerprint = "b".repeat(64), engineVersion = "offline-test")
+        val income = EditorDraft.create(state, "income", now, "l", capture = capture)
+        assertEquals(EntryKind.INCOME, income.kind)
+        assertFailsWith<DomainException> { income.command() }
+        assertFailsWith<DomainException> { income.copy(confirmed = true, kind = EntryKind.EXPENSE).command() }
+        val separate = assertIs<Command.SaveEntry>(income.copy(confirmed = true).command())
+        assertEquals(EntryKind.INCOME, separate.kind)
+        assertEquals(OriginKind.OCR, separate.originKind)
+        assertEquals(capture.fingerprint, separate.captureFingerprint)
+        val draft = EditorDraft.create(state, "refund", now, "l", refundParentId = expense.id, capture = capture)
+        assertFailsWith<DomainException> { draft.command() }
+        val command = assertIs<Command.AddRefund>(draft.copy(confirmed = true).command())
+        assertEquals(expense.id, command.expenseId)
+        assertEquals(10L, command.amountMinor)
+        assertEquals(state.datasetId, command.capture?.datasetId)
+        assertEquals(capture.fingerprint, command.capture?.fingerprint)
+    }
+
     @Test fun incompleteCapturePreservesRecognizedPartsAndRequiresEnteringTheRestBeforeSaving() {
         for (occurrence in listOf("", "2026-10-23", "2026-10-23T19:32")) {
             val draft = EditorDraft.create(data, "capture", now, "l", capture =

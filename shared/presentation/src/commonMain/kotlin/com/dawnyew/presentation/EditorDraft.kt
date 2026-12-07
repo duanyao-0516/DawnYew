@@ -88,6 +88,10 @@ data class EditorDraft(
         if (duplicateCheckPending) invalid("正在核对本机疑似重复记录，请稍后")
         duplicateCheckError?.let {invalid(it)}
         val selectedKind = kind ?: invalid("请选择这笔账单是收入还是支出")
+        if (capture?.isRefund == true) {
+            val intendedKind = if (refundParentId == null) EntryKind.INCOME else EntryKind.REFUND
+            if (selectedKind != intendedKind) invalid("请选择关联原支出，或将退款记为收入")
+        }
         if (capture?.duplicateWarning == true && !duplicateAcknowledged) invalid("请核对疑似重复记录，并确认仍要保留本次账单")
         if (needsTimeSelection) invalid("请选择或填写实际交易时间")
         if (futureCaptureTime) invalid("交易时间晚于本次核对时刻，请修改日期或时间")
@@ -95,7 +99,11 @@ data class EditorDraft(
         val minor = AmountCalculator.evaluate(amount)
         validateOccurrence(occurrence)
         val details = EntryDetails(editId.orEmpty(), accountId, recorded, if (kind == EntryKind.REFUND) false else excludedFromBudget, reconciled, projectId, merchantId)
-        val entry = if (refundParentId != null) Command.AddRefund(refundParentId, minor, occurrence, note, details, tagIds.sorted())
+        val entry = if (refundParentId != null) Command.AddRefund(refundParentId, minor, occurrence, note, details, tagIds.sorted(),
+            capture?.takeIf { it.isRefund }?.let {
+                RefundCaptureSource(captureDatasetId ?: invalid("请重新核对退款所属账本"), it.fingerprint ?: invalid("请重新识别退款截图"),
+                    it.engineVersion ?: invalid("请重新识别退款截图"), duplicateReviewVersion.takeIf { duplicateAcknowledged })
+            })
         else Command.SaveEntry(editId, ledgerId ?: invalid("请选择记入的实际账本"), selectedKind, minor,
             categoryId ?: invalid("请选择分类"), occurrence, note, expectedRevision,
             if (capture != null) OriginKind.OCR else OriginKind.MANUAL, capture?.fingerprint, capture?.engineVersion, details, tagIds.sorted(), duplicateReviewVersion.takeIf { duplicateAcknowledged }, captureDatasetId)
@@ -125,9 +133,11 @@ data class EditorDraft(
                    editId: String? = null, refundParentId: String? = null, capture: CaptureDraftUi? = null): EditorDraft {
             val existing = editId?.let { id -> state.entries.find { it.id == id && it.active } ?: invalid("这笔账单已不存在") }
             val parent = refundParentId?.let { id -> state.entries.find { it.id == id && it.active && it.kind == EntryKind.EXPENSE } ?: invalid("原支出已不存在") }
+            if (capture?.isRefund == true && existing != null) invalid("请新建退款或收入记录")
             val ledger = existing?.ledgerId ?: parent?.ledgerId ?: defaultLedgerId?.takeIf { id -> state.ledgers.any { it.id == id && !it.archived } }
             val kind = existing?.kind ?: when {
                 parent != null -> EntryKind.REFUND
+                capture?.isRefund == true -> EntryKind.INCOME
                 capture == null -> EntryKind.EXPENSE
                 capture.direction == Direction.INCOME -> EntryKind.INCOME
                 capture.direction == Direction.EXPENSE -> EntryKind.EXPENSE
@@ -142,16 +152,20 @@ data class EditorDraft(
                     .minWithOrNull(compareBy<Category> { it.sortOrder }.thenBy { it.id })?.id
             }
             val details = (existing ?: parent)?.let { entry -> state.entryDetails.find { it.entryId == entry.id } }
-            val defaultAccount = state.preferences.find { it.key == "defaultAccountId" }?.value?.takeIf { state.writableAccount(it, ledger) }
+            val accountTime = occurrence.takeIf { capture?.isRefund == true }
+            val account = if (existing != null) details?.accountId else state.captureAccount(ledger, accountTime, details?.accountId)
+            // Editing preserves historical associations. A new refund may inherit only usable dimensions.
+            fun inheritedDimension(id: String?, kind: DimensionKind) = id?.takeIf { existing != null || state.writableDimension(it, ledger, kind) }
             return EditorDraft(operationId, ledger, kind, existing?.let { Money.format(it.amountMinor) } ?: capture?.amount.orEmpty(),
                 category, occurrence.substringBefore('T'), occurrence.substringAfter('T', ""), existing?.note ?: capture?.note.orEmpty(),
                 existing?.id, existing?.revision, parent?.id, capture, confirmed = capture == null, captureDatasetId = state.datasetId.takeIf { capture != null },
-                accountId = if (existing != null) details?.accountId else details?.accountId?.takeIf { state.writableAccount(it, ledger) } ?: defaultAccount,
+                accountId = account,
                 recorded = if (existing != null) details?.recorded ?: true else true,
                 excludedFromBudget = if (kind == EntryKind.REFUND) false else details?.excludedFromBudget ?: false,
                 reconciled = if (existing != null) details?.reconciled ?: false else false,
-                projectId = details?.projectId, merchantId = details?.merchantId,
-                tagIds = state.entryTags.filter { it.entryId == (existing ?: parent)?.id }.map { it.tagId }.toSet(),
+                projectId = inheritedDimension(details?.projectId, DimensionKind.PROJECT),
+                merchantId = inheritedDimension(details?.merchantId, DimensionKind.MERCHANT),
+                tagIds = state.entryTags.filter { it.entryId == (existing ?: parent)?.id }.mapNotNull { inheritedDimension(it.tagId, DimensionKind.TAG) }.toSet(),
                 captureTimeReference = now.takeIf { capture != null }, selectedCaptureTime = capture?.preferredTime)
         }
     }

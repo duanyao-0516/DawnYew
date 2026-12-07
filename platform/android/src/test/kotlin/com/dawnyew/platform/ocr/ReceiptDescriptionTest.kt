@@ -33,6 +33,14 @@ class ReceiptDescriptionTest {
         assertEquals("香芋拿铁", details.product)
     }
 
+    @Test fun deliveryFooterAllowsALogoAndItsAdjacentServiceDescriptionInSeparateBoxes() {
+        val total = block("合计", 10, 195)
+        val name = block("星河超市", 10, 245, 90)
+        val service = block("30分钟快送超市", 98, 246)
+        assertEquals("星河超市", ReceiptDescriptions.delivery(listOf(total, name, service), listOf(total)).merchant)
+        assertNull(ReceiptDescriptions.delivery(listOf(total, name, service.copy(text = "领取优惠券")), listOf(total)).merchant)
+    }
+
     @Test fun tripUsesStopRowsInsideTheReceiptOnly() {
         val lines = listOf(block("01:23", 10, 10), block("地图地名", 110, 10),
             block("行程结束|全程2.5公里，5分钟", 10, 50), block("12:01", 10, 80), block("车站", 110, 80),

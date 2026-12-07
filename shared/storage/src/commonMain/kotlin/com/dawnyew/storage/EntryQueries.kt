@@ -67,7 +67,7 @@ internal suspend fun DawnYewDatabase.readStatistics(scope:QueryScope):Statistics
     }
 }
 
-internal suspend fun DawnYewDatabase.readCaptureDuplicates(fingerprint:String?,amountMinor:Long?,localDate:String?):CaptureDuplicateSummary {
+internal suspend fun DawnYewDatabase.readCaptureDuplicates(fingerprint:String?,amountMinor:Long?,localDate:String?,excludingExpenseId:String?):CaptureDuplicateSummary {
     fingerprint?.let(::validateDigest)
     val hasDay=amountMinor!=null && localDate!=null
     if(hasDay) { Money.requireValid(amountMinor);validateOccurrence(localDate+"T00:00:00") }
@@ -76,7 +76,12 @@ internal suspend fun DawnYewDatabase.readCaptureDuplicates(fingerprint:String?,a
         suspend fun exists(deleted:Boolean,image:Boolean,day:Boolean):Boolean {
             val clauses=mutableListOf<String>();val args=mutableListOf<String>()
             if(image && fingerprint!=null) { clauses += "json_extract(payload,'$.captureFingerprint')=?";args += fingerprint }
-            if(day && hasDay) { clauses += "(amountMinor=? AND occurrence>=? AND occurrence<=?)";args += listOf(amountMinor.toString(),localDate+"T00:00:00",localDate+"T23:59:59") }
+            if(day && hasDay) {
+                val excludeParent = if (excludingExpenseId == null) "" else " AND id<>?"
+                clauses += "(amountMinor=? AND occurrence>=? AND occurrence<=?$excludeParent)"
+                args += listOf(amountMinor.toString(),localDate+"T00:00:00",localDate+"T23:59:59")
+                if (excludingExpenseId != null) args += excludingExpenseId
+            }
             if(clauses.isEmpty()) return false
             return connection.usePrepared("SELECT 1 FROM entries WHERE ("+clauses.joinToString(" OR ")+")"+(if(deleted) " AND deletionGroupId IS NOT NULL" else "")+" LIMIT 1") { statement -> args.forEachIndexed { i,v -> statement.bindText(i+1,v) };statement.step() }
         }

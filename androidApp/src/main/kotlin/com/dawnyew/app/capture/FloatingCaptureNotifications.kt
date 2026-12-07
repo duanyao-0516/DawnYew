@@ -111,7 +111,11 @@ internal object FloatingCaptureNotifications {
         }
         val channel = if (automatic) AUTO_RESULT_CHANNEL else CHANNEL
         if (importance(context, channel) <= NotificationManager.IMPORTANCE_NONE) { feedback(context, fallback); return }
-        val type = if (outcome.direction == Direction.INCOME) "收入" else "支出"
+        val type = when {
+            outcome.isRefund -> "退款"
+            outcome.direction == Direction.INCOME -> "收入"
+            else -> "支出"
+        }
         val title = when { !outcome.active -> "这张截图的账单已在回收站"; !outcome.created -> "这张截图已记账"; else -> "已记$type ¥${Money.format(outcome.amountMinor)}" }
         val redacted = redact || (context.applicationContext as DawnYewApplication).session.lockEnabled
         val notification = base(context, channel).setContentTitle(if (redacted) "截图记账结果已就绪" else title)

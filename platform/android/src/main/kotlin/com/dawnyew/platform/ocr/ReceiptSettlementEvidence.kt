@@ -3,7 +3,7 @@ package com.dawnyew.platform.ocr
 import com.dawnyew.core.Direction
 import com.dawnyew.core.OcrTextBlock
 
-enum class ReceiptSettlementState { PAID, RECEIVED, COMPLETED, PENDING, REFUND_OR_PARTIAL, CANCELLED_OR_UNCLEAR, CONFLICT, UNKNOWN }
+enum class ReceiptSettlementState { PAID, RECEIVED, COMPLETED, PENDING, REFUNDED, REFUND_OR_PARTIAL, CANCELLED_OR_UNCLEAR, CONFLICT, UNKNOWN }
 
 internal data class ReceiptSettlement(val state: ReceiptSettlementState) {
     val direction: Direction? get() = when (state) {

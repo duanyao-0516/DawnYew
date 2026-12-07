@@ -14,6 +14,7 @@ DawnYew 常用命令
   ./dev.sh release     检查优化 Release/JNI/Lint，签名并导出带版本号的 APK
   ./dev.sh init-release-key  首次初始化本机正式签名密钥（已有密钥不覆盖）
   ./dev.sh test        运行共享层与 Android 平台主机测试
+  ./dev.sh test-ocr    用 Android 离线模型连续三轮核对本地截图语料
   ./dev.sh lint        运行 Release Lint
   ./dev.sh check       主机测试 + Debug/AndroidTest + Release/JNI/Lint 检查
   ./dev.sh clean       清理 Gradle 构建产物（保留项目 .local 缓存和密钥）
@@ -68,6 +69,7 @@ case "$COMMAND" in
         "$PROJECT_ROOT/scripts/project-gradle.sh" :platform:android:verifyReleaseOcrJni :androidApp:lintRelease "$@"
         exec python3 "$PROJECT_ROOT/scripts/release-apk.py" package
         ;;
+    test-ocr) exec python3 "$PROJECT_ROOT/scripts/test-ocr-amounts.py" "$@" ;;
     test) TASKS=("${TEST_TASKS[@]}") ;;
     lint) TASKS=(:androidApp:lintRelease) ;;
     check) TASKS=("${TEST_TASKS[@]}" :shared:ui:compileKotlinJvm

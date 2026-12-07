@@ -31,6 +31,24 @@ class FinanceEditorTest {
         assertFalse(command.details!!.excludedFromBudget)
     }
 
+    @Test fun historicalRefundUsesAnOpenAccountAndOnlyInheritsActiveDimensions() {
+        val capture = CaptureDraftUi("1.00", "2026-10-22T12:00:00", isRefund = true)
+        val existingAccount = data.accounts.single()
+        val state = data.copy(
+            accounts = listOf(existingAccount.copy(archived = true), existingAccount.copy(id = "new", openingAt = "2026-10-23T00:00:00")),
+            preferences = listOf(UserPreference("defaultAccountId", "new")),
+            dimensions = listOf(Dimension("shop","l",DimensionKind.MERCHANT,"旧店",archived=true),
+                Dimension("tag","l",DimensionKind.TAG,"促销",archived=true),
+                Dimension("project","l",DimensionKind.PROJECT,"出差")),
+        )
+        val draft = EditorDraft.create(state, "refund", "2026-10-24T12:00:00","l",refundParentId="e", capture=capture)
+        assertNull(draft.accountId)
+        assertNull(draft.merchantId)
+        assertTrue(draft.tagIds.isEmpty())
+        assertEquals("project",draft.projectId)
+        assertEquals("a",state.entryDetails.single().accountId)
+    }
+
     @Test fun defaultAccountMustBeWritableInTheSelectedLedger() {
         val preferred = data.copy(preferences = listOf(UserPreference("defaultAccountId", "a")))
         assertEquals("a", EditorDraft.create(preferred, "new", "2026-10-24T12:00:00", "l").accountId)

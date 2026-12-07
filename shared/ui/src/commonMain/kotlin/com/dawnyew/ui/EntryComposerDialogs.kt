@@ -27,7 +27,10 @@ import com.dawnyew.presentation.EditorDraft
         EntryComposerDialog.Category -> ChoiceDialog("全部分类", categories.map { it.id to it.name }, draft.categoryId,
             { id -> if (!busy && id != null) { onChange(EditorChange.Category(id)); ui.closeDialog() } }, ui::closeDialog)
         EntryComposerDialog.Account -> draft.ledgerId?.let { ledger ->
-            val accounts: List<Pair<String?, String>> = listOf(null to "无账户") + s.spendableAccounts(ledger, draft.accountId).map { it.id to (it.name + if (it.archived) " · 已归档" else "") }
+            val refundTime = draft.occurrence.takeIf { draft.capture?.isRefund == true && draft.hasValidOccurrence }
+            val accounts: List<Pair<String?, String>> = listOf(null to "无账户") + s.spendableAccounts(ledger, draft.accountId)
+                .filter { refundTime == null || it.openingAt <= refundTime }
+                .map { it.id to (it.name + if (it.archived) " · 已归档" else "") }
             ChoiceDialog("选择账户", accounts, draft.accountId, { id -> if (!busy) { onChange(EditorChange.Account(id)); ui.closeDialog() } }, ui::closeDialog)
         }
         EntryComposerDialog.Tags -> {
